@@ -55,6 +55,14 @@ uint8_t config_received;
 moving_avg<float> motor_amps_avg;
 moving_avg<float> batt_amps_avg;
 
+// Define page nodes with their draw functions
+page_node_t page_main        = {(page_draw_fn) &page_controller::page_main_draw, 0, 0};
+page_node_t page_cfg         = {(page_draw_fn) &page_controller::page_cfg_draw, 0, 0};
+page_node_t page_log         = {(page_draw_fn) &page_controller::page_log_draw, 0, 0};
+page_node_t page_details     = {(page_draw_fn) &page_controller::page_details_draw, 0, 0};
+page_node_t page_performance = {(page_draw_fn) &page_controller::page_performance_draw, 0, 0};
+page_node_t page_debug       = {(page_draw_fn) &page_controller::page_debug_draw, 0, 0};
+
 volatile perf_tracker pt_page_update;
 volatile perf_tracker pt_page_draw;
 volatile perf_tracker pt_log_write;
@@ -138,6 +146,13 @@ uint8_t is_daytime (void)
 }
 
 
+// Convenience function to set node connections
+void page_node_connect(page_node_t *node, page_node_t *next, page_node_t *prev)
+{
+    node->next = next;
+    node->prev = prev;
+}
+
 page_controller::page_controller(void)
 {
     absolute_time_t btn_init;
@@ -203,17 +218,26 @@ page_controller::page_controller(void)
     config_table[CFG_ESC_COMM].store = &speed_max_store;
 
 
+    // Connect pages in the order they should be displayed
+    page_node_connect(&page_main, &page_cfg, &page_performance);
+    page_node_connect(&page_cfg, &page_log, &page_main);
+    page_node_connect(&page_log, &page_details, &page_cfg);
+    page_node_connect(&page_details, &page_performance, &page_log);
+    page_node_connect(&page_performance, &page_main, &page_details);
 
+
+    current_page = &page_main;  // Set first page to be shown on startup
+    new_page = 1;
 
     // Add page functions to list
-    page_fn[0] = (page_draw_fn) &page_controller::page_main_draw;
-    page_fn[1] = (page_draw_fn) &page_controller::page_cfg_draw;    
-    page_fn[2] = (page_draw_fn) &page_controller::page_log_draw;
-    page_fn[3] = (page_draw_fn) &page_controller::page_details_draw;    
-    page_fn[4] = (page_draw_fn) &page_controller::page_performance_draw;
-    page_fn[5] = (page_draw_fn) &page_controller::page_debug_draw;
-    page_idx = 0;   // Default page shown on startup
-    new_page = 1;
+    // page_fn[0] = (page_draw_fn) &page_controller::page_main_draw;
+    // page_fn[1] = (page_draw_fn) &page_controller::page_cfg_draw;    
+    // page_fn[2] = (page_draw_fn) &page_controller::page_log_draw;
+    // page_fn[3] = (page_draw_fn) &page_controller::page_details_draw;    
+    // page_fn[4] = (page_draw_fn) &page_controller::page_performance_draw;
+    // page_fn[5] = (page_draw_fn) &page_controller::page_debug_draw;
+    // page_idx = 0;   // Default page shown on startup
+    // new_page = 1;
 
     // Log system init
     u8log_Init(&u8log, U8LOG_WIDTH, U8LOG_HEIGHT, u8log_buf);
@@ -267,6 +291,15 @@ void page_controller::update(void)
                 set_backlight(*((uint8_t *)config_table[CFG_BACKLIGHT_BRIGHTNESS].value));
             break;
     }
+
+
+    // Patch in debug page if a crash happened
+    if (page_debug.next == 0 && previous_crash.magic == 0xDEADBEEF && (previous_crash.reason != 0 || previous_crash.watchdog_trip))
+    {
+        page_node_connect(&page_debug, &page_main, &page_performance);
+        page_main.prev = &page_debug;
+        page_performance.next = &page_debug;
+    }    
 
     // Process button inputs
     btn_poll_time = get_absolute_time();    
@@ -337,20 +370,23 @@ void page_controller::update(void)
     // If left PB is held and right PB is not, decrement page index if possible
     if (btn_held[PB_LEFT] && btn_state[PB_RIGHT])
     {
-        if (page_idx > 0)
-            page_idx--;
-        else
-            page_idx = PAGE_COUNT-1;    // Wrap to last page
+        // if (page_idx > 0)
+        //     page_idx--;
+        // else
+        //     page_idx = PAGE_COUNT-1;    // Wrap to last page
+        current_page = current_page->prev;
 
         new_page = 1;
         btn_lockouts[PB_LEFT] = get_absolute_time();  // Reset time PB was pressed so it's no longer held
     }
     else if (btn_held[PB_RIGHT] && btn_state[PB_LEFT])
     {
-        if(page_idx < PAGE_COUNT-1)
-            page_idx++;
-        else
-            page_idx = 0;       // Wrap to first page
+        // if(page_idx < PAGE_COUNT-1)
+        //     page_idx++;
+        // else
+        //     page_idx = 0;       // Wrap to first page
+        current_page = current_page->next;
+
         new_page = 1;
         btn_lockouts[PB_RIGHT] = get_absolute_time();  // Reset time PB was pressed so it's no longer held
     }
@@ -486,7 +522,8 @@ void page_controller::log_write_string(char *log_str)
 // Call the draw function for the current page
 void page_controller::draw_page(void)
 {
-    page_fn[page_idx]();
+    //page_fn[page_idx]();
+    current_page->draw_fn();
 }
 
 

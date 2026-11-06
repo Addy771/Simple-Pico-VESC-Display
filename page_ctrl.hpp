@@ -211,6 +211,16 @@ class bar_graph
 };
 
 
+typedef struct page_node_t
+{
+    page_draw_fn draw_fn;
+    struct page_node_t *next;
+    struct page_node_t *prev;
+
+} page_node_t;
+
+void page_node_connect(page_node_t *node, page_node_t *next, page_node_t *prev);
+
 class page_controller
 {
     private:
@@ -222,6 +232,7 @@ class page_controller
         mui_t mui;         
         uint8_t page_idx;
         page_draw_fn page_fn[PAGE_COUNT];
+        page_node_t *current_page;
         absolute_time_t btn_lockouts[BUTTON_COUNT];
         uint8_t btn_state[BUTTON_COUNT];
         uint8_t btn_gpio[BUTTON_COUNT];
