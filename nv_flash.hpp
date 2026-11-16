@@ -40,9 +40,10 @@ typedef struct
 
 typedef enum
 {
-    COMM_USE_CAN = (1 << 0),
-    BL_MODE_B0 = (1 << 1),
-    BL_MODE_B1 = (1 << 2)
+    COMM_USE_CAN        = (1 << 0),
+    BL_MODE_B0          = (1 << 1),
+    BL_MODE_B1          = (1 << 2),
+    MULTI_ESC_MODE      = (1 << 3)
 } nv_flags;
 
 
@@ -52,8 +53,10 @@ class nv_flash_storage
         nv_flash_struct data;
         void init(void);
         void alt_core_init(void);
-        void store_data();
-        void flash_operations(void);
+        void store_data(void);
+        uint8_t get_flag(nv_flags flag);
+        void set_flag(nv_flags flag);
+        void flash_operations();
         static void static_wrapper(void *Param);        
         uint8_t block_id;
         int8_t page_id;

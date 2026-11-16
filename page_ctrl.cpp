@@ -39,6 +39,7 @@ volatile extern uint8_t vesc_connected;
 extern char log_filename[];
 //extern nv_flash_storage page_ctrl.nv_settings;
 extern page_controller page_ctrl;
+extern uint8_t vesc_id_count;
 
 datetime_t cfg_datetime;
 datetime_t day_start;
@@ -56,7 +57,7 @@ moving_avg<float> motor_amps_avg;
 moving_avg<float> batt_amps_avg;
 
 // Define page nodes with their draw functions
-page_node_t page_main        = {(page_draw_fn) &page_controller::page_main_draw, 0, 0};
+page_node_t page_main        = {(page_draw_fn) &page_controller::page_single_main_draw, 0, 0};
 page_node_t page_cfg         = {(page_draw_fn) &page_controller::page_cfg_draw, 0, 0};
 page_node_t page_log         = {(page_draw_fn) &page_controller::page_log_draw, 0, 0};
 page_node_t page_details     = {(page_draw_fn) &page_controller::page_details_draw, 0, 0};
@@ -229,8 +230,14 @@ page_controller::page_controller(void)
     current_page = &page_main;  // Set first page to be shown on startup
     new_page = 1;
 
+    // If multi mode was previously enabled, change main page to the multi ESC version
+    if (nv_settings.get_flag(MULTI_ESC_MODE))
+    {
+        page_main.draw_fn = (page_draw_fn) &page_controller::page_multi_main_draw;
+    }
+
     // Add page functions to list
-    // page_fn[0] = (page_draw_fn) &page_controller::page_main_draw;
+    // page_fn[0] = (page_draw_fn) &page_controller::page_single_main_draw;
     // page_fn[1] = (page_draw_fn) &page_controller::page_cfg_draw;    
     // page_fn[2] = (page_draw_fn) &page_controller::page_log_draw;
     // page_fn[3] = (page_draw_fn) &page_controller::page_details_draw;    
@@ -300,6 +307,17 @@ void page_controller::update(void)
         page_main.prev = &page_debug;
         page_performance.next = &page_debug;
     }    
+
+
+    // Enable multi-ESC mode if more than 1 ESC was found
+    if (nv_settings.get_flag(MULTI_ESC_MODE) == 0 && vesc_id_count > 1)
+    {
+        page_main.draw_fn = (page_draw_fn) &page_controller::page_multi_main_draw;  // Use multi-ESC main page now
+
+        nv_settings.set_flag(MULTI_ESC_MODE);
+        nv_settings.store_data();
+    }
+
 
     // Process button inputs
     btn_poll_time = get_absolute_time();    
@@ -752,8 +770,8 @@ void page_controller::draw_speed_bar(uint8_t x, uint8_t y, float speed)
 }
 
 
-// 
-void page_controller::page_main_draw(void)
+// Main page for single ESC mode
+void page_controller::page_single_main_draw(void)
 {
     static char print_buf[30];
     datetime_t rtc_time;
@@ -813,6 +831,189 @@ void page_controller::page_main_draw(void)
         // Motor current label
         u8g2_SetFont(&u8g2, u8g2_font_helvR08_tf);
         draw_string(0, side_bar_y-19, "Motor Amps");
+
+        // Battery level bar
+        static bar_graph batt_level(&u8g2, 0, side_bar_y+30, 16, 60, 0, 100, LEFT_TO_RIGHT);
+        batt_level.set_font(u8g2_font_t0_11_te);
+
+        // Battery level label
+        u8g2_SetFont(&u8g2, u8g2_font_helvR08_tf);    
+        draw_string(0, side_bar_y+11, "Battery (%%)");
+
+        u8g2_DrawFrame(&u8g2, 59, side_bar_y+17, 5, 10);    // Button-tip to make bar look like a battery 
+
+        // Power bar
+        const uint8_t pwr_bar_h = 12;
+
+        static bar_graph pwr_bar_neg(&u8g2, 0, 127, pwr_bar_h, 128, 0, 5000, RIGHT_TO_LEFT);
+        static bar_graph pwr_bar_pos(&u8g2, 127, 127, pwr_bar_h, 127, 0, 5000, LEFT_TO_RIGHT);
+
+        // Group together floating point code and run with mutex
+        mutex_enter_blocking(&float_mutex);
+
+        // If this frame is not to be skipped, update values
+        if (!skip_frames)
+        {
+            battery_voltage_buf = v_in_smoothed.get_value();
+            battery_current_buf = esc_data.current_in;
+            battery_power_buf = esc_data.p_in;
+            efficiency_wh_km_buf = wh_used / session_distance;
+        }
+
+        if (esc_data.p_in >= 0)
+        {
+            pwr_bar_neg.draw(0);
+            pwr_bar_pos.draw(esc_data.p_in);
+        }
+        else
+        {
+            pwr_bar_neg.draw(fabs(esc_data.p_in));
+            pwr_bar_pos.draw(0);        
+        }
+
+        batt_level.draw(esc_data.battery_level);    
+        MTR_current.draw(fabs(esc_data.current_motor));   
+        FET_temp.draw(esc_data.temp_mos);
+        MTR_temp.draw(esc_data.temp_motor);     
+
+        // Text values
+        // Battery power
+        u8g2_SetFont(&u8g2, u8g2_font_helvB10_tf);   
+
+        format_with_si(battery_voltage_buf, print_buf, sizeof(print_buf), "V");
+        draw_string(0, side_bar_y+46, print_buf);
+
+        format_with_si(battery_current_buf, print_buf, sizeof(print_buf), "A");
+        draw_string(0, side_bar_y+64, print_buf);
+
+        format_with_si(battery_power_buf, print_buf, sizeof(print_buf), "W");
+        draw_string(0, side_bar_y+82, print_buf);
+
+        // Odometer related
+        uint8_t odo_start_x = 192;
+        u8g2_SetFont(&u8g2, u8g2_font_helvR08_tf);    
+        // draw_string(odo_start_x, side_bar_y+30, "Trip A | B");
+        // draw_string(odo_start_x, side_bar_y+44, "1337  1337");
+        draw_string(odo_start_x+33, side_bar_y+31, "%.1f", nv_settings.data.trip_a);
+        draw_string(odo_start_x+33, side_bar_y+45, "%.1f", nv_settings.data.trip_b);    
+        draw_string(odo_start_x, side_bar_y+58, "Odo: %.1f", esc_data.odometer);
+        draw_string(odo_start_x, side_bar_y+72, "Wh/km: %.1f", efficiency_wh_km_buf);
+
+        mutex_exit(&float_mutex);
+
+        // Status / Error icons
+        draw_SD_icon(70, 1);
+        draw_ESC_icon(87, 0);
+        draw_bug_icon(160, 0);
+        // Wifi?
+        // Load outputs?
+
+        if (rtc_connected)
+        {
+            rtc_get_datetime(&rtc_time);
+            u8g2_SetFont(&u8g2, u8g2_font_t0_11_te);      
+            draw_string(113, 9, "%02d:%02d", rtc_time.hour, rtc_time.min);
+        }
+    }
+
+    // Pass button presses to MUI
+    if (btn_pressed[PB_LEFT])
+    {
+        last_event_time = get_absolute_time();
+        mui_PrevField(&mui);
+    }
+    else if (btn_pressed[PB_RIGHT])
+    {
+        last_event_time = get_absolute_time();
+        mui_NextField(&mui);
+    }
+
+    if (btn_pressed[PB_CONFIRM])
+    {
+        last_event_time = get_absolute_time();
+        mui_SendSelect(&mui);
+    }
+    // Trip counters as labels, unselected
+    if (mui_GetCurrentFormId(&mui) == 2)
+    {
+        if (btn_pressed[PB_LEFT] || btn_pressed[PB_RIGHT])
+        {
+            mui_GotoForm(&mui, 3, 0); 
+        }
+    }
+    // Trip counters as buttons, selected
+    else if (mui_GetCurrentFormId(&mui) == 3)
+    {
+        // If timeout is up, return to form 2
+        if ((absolute_time_diff_us(last_event_time, get_absolute_time())/1e6) >= INACTIVITY_TIME_S)
+            mui_GotoForm(&mui, 2, 0);
+    }
+
+    mui_Draw(&mui);
+    u8g2_SendBuffer(&u8g2);
+}
+
+// Main page for multi ESC mode
+void page_controller::page_multi_main_draw(void)
+{
+    static char print_buf[30];
+    datetime_t rtc_time;
+    static absolute_time_t last_event_time = get_absolute_time();
+    static float battery_voltage_buf = 0.0f;
+    static float battery_current_buf = 0.0f;
+    static float battery_power_buf = 0.0f;
+    static float efficiency_wh_km_buf = 0.0f;
+
+    u8g2_ClearBuffer(&u8g2);
+    
+    // Tasks that happen once when the page first appears
+    if (new_page)
+    {
+        new_page = 0;
+        mui_GotoForm(&mui, 2, 0);   // Trip counters unselected
+    }
+
+    // Form 5: Reset trip A counter
+    if (mui_GetCurrentFormId(&mui) == 5)
+    {
+        nv_settings.data.trip_a = 0.0f;
+        nv_settings.store_data();
+        mui_GotoForm(&mui, 3, 0);   // Trip counters selected
+    }
+    // Form 7: Reset trip B counter
+    else if (mui_GetCurrentFormId(&mui) == 7)
+    {
+        nv_settings.data.trip_b = 0.0f;
+        nv_settings.store_data();
+        mui_GotoForm(&mui, 3, 0);   // Trip counters selected
+    }
+
+    // Don't draw page items when in a prompt form
+    if (mui_GetCurrentFormId(&mui) != 4 && mui_GetCurrentFormId(&mui) != 6)
+    {
+        draw_speed_bar(67, 112, speed_smoothed.get_value());    
+        const uint8_t side_bar_y = 27;
+
+        // Temperature bars
+        static bar_graph FET_temp(&u8g2, 210, side_bar_y, 16, 46, 0, 120, RIGHT_TO_LEFT);
+        static bar_graph MTR_temp(&u8g2, 210, side_bar_y+19, 16, 46, 0, 120, RIGHT_TO_LEFT);
+
+        FET_temp.set_font(u8g2_font_t0_11_te);
+        MTR_temp.set_font(u8g2_font_t0_11_te);
+        
+        // Temperature labels
+        u8g2_SetFont(&u8g2, u8g2_font_helvR08_tf);
+        draw_string(210, side_bar_y-19, "Temps \xB0" "C");
+        draw_string(190, side_bar_y-4, "FET");
+        draw_string(188, side_bar_y+15, "MTR");
+
+        // Motor current bar
+        static bar_graph MTR_current(&u8g2, 0, side_bar_y, 16, 60, 0,  120, LEFT_TO_RIGHT);
+        // MTR_current.set_font(u8g2_font_t0_11_te);
+
+        // Motor current label
+        // u8g2_SetFont(&u8g2, u8g2_font_helvR08_tf);
+        // draw_string(0, side_bar_y-19, "Motor Amps");
 
         // Battery level bar
         static bar_graph batt_level(&u8g2, 0, side_bar_y+30, 16, 60, 0, 100, LEFT_TO_RIGHT);

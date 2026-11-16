@@ -267,7 +267,8 @@ class page_controller
         void log_write_string(char *log_str);
 
         // page functions
-        void page_main_draw(void);
+        void page_single_main_draw(void);
+        void page_multi_main_draw(void);
         void page_log_draw(void);
         void page_cfg_draw(void);
         void page_details_draw(void);

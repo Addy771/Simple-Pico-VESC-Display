@@ -121,3 +121,17 @@ static void nv_flash_storage::static_wrapper(void *Param)
     instance->flash_operations();
 }
 
+
+/// @brief return flag bit
+uint8_t nv_flash_storage::get_flag(nv_flags flag)
+{
+    return data.flags & flag;
+}
+
+
+/// @brief set flag bit
+void nv_flash_storage::set_flag(nv_flags flag)
+{
+    data.flags |= flag;
+}
+
