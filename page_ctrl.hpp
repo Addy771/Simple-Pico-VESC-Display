@@ -37,6 +37,47 @@ extern volatile perf_tracker pt_page_update;
 extern volatile perf_tracker pt_page_draw;
 extern volatile perf_tracker pt_log_write;
 
+
+// Miscellaneous config data and calculated values that don't get logged
+typedef struct
+{
+    float gear_ratio;
+    float wheel_diameter;
+    uint8_t motor_poles;
+    uint8_t config_received;
+} misc_data_t;
+
+extern misc_data_t misc_data;
+
+
+// State machine to track requesting from multiple ESCs
+typedef enum
+{
+    STATE_STANDBY,
+    STATE_ESC_RQ,
+    STATE_ESC_WAIT,
+    STATE_ESC_DONE,
+    STATE_DO_LOGGING,
+    STATE_SCAN_CAN,
+    STATE_REQUEST_CFG_INIT,
+    STATE_REQUEST_CFG_SEND,
+    STATE_REQUEST_CFG_WAIT
+} esc_poll_state_t;
+
+
+// ESC polling control data
+typedef struct
+{
+    absolute_time_t timeout;  
+    uint32_t esc_dc;  
+    esc_poll_state_t state;
+    uint8_t esc_selected;
+    uint8_t esc_count;
+} esc_ctrl_t;
+
+extern esc_ctrl_t esc_ctrl;
+
+
 typedef enum
 {
     PB_LEFT = 0,
@@ -91,6 +132,7 @@ typedef enum
     BOTTOM_TO_TOP,
     TOP_TO_BOTTOM
 } bar_orientation;
+
 
 #define BAR_UNITS_BUF 10
 
@@ -221,6 +263,7 @@ typedef struct page_node_t
 
 void page_node_connect(page_node_t *node, page_node_t *next, page_node_t *prev);
 
+
 class page_controller
 {
     private:
@@ -243,7 +286,7 @@ class page_controller
         uint8_t u8log_buf[U8LOG_WIDTH*U8LOG_HEIGHT];
         mutex_t float_mutex;
         nv_flash_storage nv_settings;
-        log_data_t esc_data;
+        log_data_t esc_data;    //////// OLD log data structure, to be removed
         moving_avg<float> v_in_smoothed;
         moving_avg<float> speed_smoothed;
         float wh_used;

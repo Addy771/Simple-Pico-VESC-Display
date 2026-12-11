@@ -53,6 +53,9 @@ float wheel_diameter;
 float watt_min;
 float watt_max;
 uint8_t config_received;
+misc_data_t misc_data;
+esc_ctrl_t esc_ctrl = {0};
+
 moving_avg<float> motor_amps_avg;
 moving_avg<float> batt_amps_avg;
 
@@ -68,8 +71,8 @@ volatile perf_tracker pt_page_update;
 volatile perf_tracker pt_page_draw;
 volatile perf_tracker pt_log_write;
 
-volatile extern absolute_time_t core1_last_loop;
-
+extern volatile absolute_time_t core1_last_loop;
+extern volatile log_data_combined_t log_data;
 
 // Scale value and add SI prefixes to keep length of number printout short
 void format_with_si(float value, char *out_buf, size_t buf_len, const char *unit)

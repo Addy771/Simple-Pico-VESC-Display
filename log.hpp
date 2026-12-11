@@ -63,7 +63,7 @@ typedef struct
 
 // Log data fields are defined with an X macro to generate the necessary structures
 #define COMMON_LOG_FIELDS(X)    \
-    X(float, p_in)    \
+    X(float, p_in_total)    \
     X(float, speed_kph)    \
     X(float, odometer)    
 
@@ -78,6 +78,7 @@ typedef struct
     X(float, temp_motor)    \
     X(float, current_motor)    \
     X(float, current_in)    \
+    X(float, p_in)      \
     X(float, id)    \
     X(float, iq)    \
     X(float, duty_now )    \
@@ -91,6 +92,8 @@ typedef struct
     X(int32_t, tachometer_abs)    \
     X(float, position )    \
     X(int32_t, vesc_id)    \
+    X(float, adc1_decoded)      \
+    X(float, adc2_decoded)      \
     X(float, vd)    \
     X(float, vq)    \
     X(mc_fault_code, fault_code)
@@ -113,8 +116,17 @@ typedef struct
 
 typedef struct
 {
+    float gear_ratio;
+    float wheel_diameter;    
+    uint8_t motor_poles;
+} esc_cfg_t;
+
+
+typedef struct
+{
     common_log_data_t common;
     esc_log_data_t esc[MAX_ESCS];
+    esc_cfg_t config[MAX_ESCS];
 } log_data_combined_t;
 
 #undef DECLARE_FIELD
@@ -128,4 +140,4 @@ FRESULT append_data_pt(log_data_t *data);
 void print_and_log(const char *format, ...);
 void generate_csv_head(FIL *log_file, uint8_t esc_count);
 void write_data_row(FIL *log_file, uint8_t esc_count);
-#endif
+#endif                

@@ -69,6 +69,7 @@ typedef struct
 {
     uint8_t msg[6];
     uint8_t length;
+    uint8_t id;         
 } comm_msg;
 
 static struct can2040 cbus;
@@ -113,6 +114,7 @@ volatile absolute_time_t core1_last_loop = current_time_ms;
 page_controller page_ctrl;
 log_data_t *data_pt;
 mutex_t *float_mutex;
+extern volatile log_data_combined_t log_data;
 
 
 // Core 0
@@ -541,6 +543,63 @@ static void PIOx_IRQHandler(void)
 }
 
 
+// Add the polling requests for a single ESC to the request queue
+void generate_requests(uint8_t id)
+{
+    comm_msg request_msg;
+    memset(request_msg.msg, 0, 6); 
+    request_msg.id = id;
+
+    // Main data polling
+    request_msg.msg[0] = COMM_GET_VALUES;
+    request_msg.length = 1;
+    comm_request_buf.push(request_msg);
+
+    // Throttle + regen input values
+    request_msg.msg[0] = COMM_GET_DECODED_ADC;
+    request_msg.length = 1;
+    comm_request_buf.push(request_msg);
+
+    // Battery level
+    // as this is the last request, when it's received we move on to the next ESC or data processing
+    int32_t idx = 1;
+    request_msg.msg[0] = COMM_GET_VALUES_SETUP_SELECTIVE;
+        // battery_level (1 << 8)
+    buffer_append_uint32(request_msg.msg, (1 << 8), &idx);
+    request_msg.length = 5;
+    comm_request_buf.push(request_msg);    
+}
+
+
+// Calculate values that belong to the system as a whole rather than an individual ESC
+void calc_common_values(void)
+{
+    uint8_t escs_active = 0;
+    
+    mutex_enter_blocking(float_mutex);
+
+    log_data.common.p_in_total = 0.0;
+
+    for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
+    {
+        // Make sure current ESC was not flagged as disconnected
+        if ((esc_ctrl.esc_dc & (1 << (esc_n + 1))) == 0)
+        {
+            escs_active++;
+
+            // Sum input power of each ESC  
+            log_data.common.p_in_total += log_data.esc[esc_n].p_in; 
+
+            // Calculate speed for each wheel and average the values
+
+        }
+    }
+
+
+    mutex_exit(float_mutex);  
+}
+
+
 // Second core thread. Handles UART/CAN communication and SD card logging
 void core1_entry()
 {
@@ -576,7 +635,7 @@ void core1_entry()
     comm_msg request_msg;
     uint8_t can_ping_addr;
     uint8_t can_scan_active = 0;
-    uint8_t can_scan_complete = 0;
+
 
     page_ctrl.nv_settings.alt_core_init();     // Allows core 0 to stop this core while doing flash operations
 
@@ -621,58 +680,139 @@ void core1_entry()
         display_can_id = page_ctrl.nv_settings.data.user_disp_can_id;
     }    
 
+    if (page_ctrl.nv_settings.get_flag(COMM_USE_CAN) == 0)
+    {
+        // UART mode
+        esc_ctrl.esc_count = 1;     // In UART mode there can only be one ESC
+        esc_ctrl.state = STATE_REQUEST_CFG_INIT;
+    }
+    else
+    {
+        // CAN mode
+        esc_ctrl.state = STATE_SCAN_CAN;
+    }
+    esc_ctrl.esc_selected = 0;   
 
     next_sample = get_absolute_time();    
     sd_last_attempt = get_absolute_time();
     comm_retry = delayed_by_ms(get_absolute_time(), 10*COMM_MSG_TIMEOUT_MS);
     next_ping_time = delayed_by_ms(get_absolute_time(), 2000);  // Start ping scanning 2 seconds after boot
 
+
     //DBG_PRINT("Comm. interface init complete.\n");
     crash_info.core1_state = C1_INIT_DONE;
     while (true)
     {
         core1_last_loop = get_absolute_time();      
+        crash_info.core1_state = C1_LOOP_TOP;
 
-        crash_info.core1_state = C1_GENERATE_REQUESTS;
-        if (!config_received && comm_retry < get_absolute_time())
+        switch (esc_ctrl.state)
         {
-            // Generate config request messages
-            memset(request_msg.msg, 0, 6);     
-            request_msg.msg[0] = COMM_GET_MCCONF_TEMP;
-            request_msg.length = 1;
-            comm_request_buf.push(request_msg);            
-            comm_retry = delayed_by_ms(get_absolute_time(), 10*COMM_MSG_TIMEOUT_MS);
+            case STATE_STANDBY:
+                // If it's time to get the next set of sample data, move the state machine out of standby
+                if (time_reached(next_sample) && esc_ctrl.esc_selected == 0)
+                {
+                    next_sample = delayed_by_ms(next_sample, 1000 / LOG_SAMPLE_RATE);        
+                    esc_ctrl.esc_selected = 1;
+                    esc_ctrl.state = STATE_ESC_RQ;
+                    esc_ctrl.esc_dc = 0;    // Clear all disconnect flags
+                }
+                break;
+                
+            case STATE_ESC_RQ:
+                esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS);
+                generate_requests(vesc_can_ids[esc_ctrl.esc_selected-1]);
+                esc_ctrl.state = STATE_ESC_WAIT;
+                break;
+
+            case STATE_ESC_WAIT:
+                // If responses are received, process_data() will advance the state machine
+                // If responses weren't received before the timeout, indicate which ESC didn't respond and proceed
+                if (time_reached(esc_ctrl.timeout))
+                {
+                    esc_ctrl.esc_dc |= (1 << esc_ctrl.esc_selected);
+                    esc_ctrl.state = STATE_ESC_DONE;
+                }
+                break;
+
+            case STATE_ESC_DONE:
+                if (esc_ctrl.esc_selected < esc_ctrl.esc_count)
+                {
+                    // Set up for the next ESC to be polled
+                    esc_ctrl.esc_selected++;
+                    esc_ctrl.state = STATE_ESC_RQ;
+                }
+                else
+                {
+                    // All connected ESCs polled
+                    esc_ctrl.esc_selected = 0;
+                    esc_ctrl.state = STATE_STANDBY;  
+                    ////////// do common data calculations
+                    do_logging = 1;                  
+                }
+                break;
+
+            case STATE_REQUEST_CFG_INIT:
+                if (time_reached(comm_retry))
+                {
+                    esc_ctrl.esc_dc = 0;
+                    esc_ctrl.esc_selected = 0;
+
+                    // Flag each ESC to get config from
+                    for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
+                    {
+                        esc_ctrl.esc_dc |= (1 << esc_n);    // Track each ESC response with a flag bit                        
+                    }
+
+                    esc_ctrl.state = STATE_REQUEST_CFG_SEND;
+                    comm_retry = delayed_by_ms(get_absolute_time(), 10*COMM_MSG_TIMEOUT_MS);    // Retry later if config requests went unanswered
+                }
+                break;
+
+            case STATE_REQUEST_CFG_SEND:
+
+                // Add config request to the queue
+                memset(request_msg.msg, 0, 6);     
+                request_msg.msg[0] = COMM_GET_MCCONF_TEMP;
+                request_msg.length = 1;
+                request_msg.id = vesc_can_ids[esc_ctrl.esc_selected]; 
+                comm_request_buf.push(request_msg);      
+                
+                esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS);
+                break;
+
+            case STATE_REQUEST_CFG_WAIT:
+                // If DC flag was cleared, config was received
+                if ((esc_ctrl.esc_dc & (1 << esc_ctrl.esc_selected) == 0))
+                {
+                    if (esc_ctrl.esc_selected == (esc_ctrl.esc_count - 1))
+                    {
+                        // Config received from all ESCs, setup complete
+                        esc_ctrl.state = STATE_STANDBY;
+                        esc_ctrl.esc_selected = 0;
+                    }
+                    else
+                    {
+                        // Request config from the next ESC
+                        esc_ctrl.state = STATE_REQUEST_CFG_SEND;
+                        esc_ctrl.esc_selected++;
+                    }
+                }
+                else if (time_reached(esc_ctrl.timeout))
+                {
+                    // ESC did not respond in time, restart request process
+                    esc_ctrl.state = STATE_REQUEST_CFG_INIT;
+                }
+                break;
+            
+            default:
+                break;    
         }
 
-        // Add request messages to queue if it's time to get updated data from ESC
-        if (next_sample < get_absolute_time())
-        {
-            next_sample = delayed_by_ms(next_sample, 1000 / LOG_SAMPLE_RATE);        
-
-            memset(request_msg.msg, 0, 6); 
-
-            // Main data polling
-            request_msg.msg[0] = COMM_GET_VALUES;
-            request_msg.length = 1;
-            comm_request_buf.push(request_msg);
-
-            // Throttle + regen input values
-            request_msg.msg[0] = COMM_GET_DECODED_ADC;
-            request_msg.length = 1;
-            comm_request_buf.push(request_msg);
-
-            // Battery level
-            int32_t idx = 1;
-            request_msg.msg[0] = COMM_GET_VALUES_SETUP_SELECTIVE;
-             // battery_level (1 << 8)
-            buffer_append_uint32(request_msg.msg, (1 << 8), &idx);
-            request_msg.length = 5;
-            comm_request_buf.push(request_msg);
-        }
 
         crash_info.core1_state = C1_COMM_RECEIVE;
         // Handle CAN messages if CAN mode is enabled
-        if (page_ctrl.nv_settings.data.flags & COMM_USE_CAN)
+        if (page_ctrl.nv_settings.get_flag(COMM_USE_CAN))
         {
             if (!can_rx_buf.is_empty())
             {
@@ -706,9 +846,6 @@ void core1_entry()
                 }
             }
 
-            // Need some method to send next packet type after first is received
-            // and to run log data saving after all desired packets were received
-
             // If it's time to poll ESC and an ESC ID is known, send out requests for data
             //if (vesc_id_count != 0 && (next_sample + (100000 / LOG_SAMPLE_RATE)) < get_absolute_time())
             //if(vesc_id_count != 0 && !comm_request_buf.is_empty())
@@ -735,28 +872,10 @@ void core1_entry()
                     DBG_PRINT("Display CAN ID selected: 0x%02X\n", display_can_id);
                 }
             }
-
-            // // If no VESCs are known send out a ping to the broadcast address 0xFF
-            // if (vesc_id_count == 0 && next_ping_time < get_absolute_time())
-            // {
-            //     DBG_PRINT("Initiating CAN bus scan on connected ESCs.\n");
-            //     // cur_msg.id = (CAN_PACKET_PING << 8) | 0xFF | CAN2040_ID_EFF;
-            //     // cur_msg.dlc = 0;    // no data for ping
-            //     // can_tx_buf.push(cur_msg);
-
-                
-            //     // Use CAN short buffer to send a UART command COMM_PING_CAN
-            //     cur_msg.id = (CAN_PACKET_PROCESS_SHORT_BUFFER << 8) | 0xFF | CAN2040_ID_EFF;
-            //     cur_msg.data[0] = display_can_id;
-            //     cur_msg.data[1] = 0;
-            //     cur_msg.data[2] = COMM_PING_CAN;
-            //     cur_msg.dlc = 3;
-            //     can_tx_buf.push(cur_msg);
-            //     next_ping_time = delayed_by_ms(get_absolute_time(), 1000*COMM_MSG_TIMEOUT_MS);
-            // }   
+ 
             
             // initiate scan to ping all addresses if it wasn't done yet
-            if (!can_scan_complete && !can_scan_active && next_ping_time < get_absolute_time())
+            if (esc_ctrl.state == STATE_SCAN_CAN && !can_scan_active && next_ping_time < get_absolute_time())
             {
                 can_scan_active = 1;
                 can_ping_addr = 1;  // Skip address 0
@@ -778,18 +897,35 @@ void core1_entry()
                 if (can_ping_addr == 255)
                 {
                     can_scan_active = 0;
-                    can_scan_complete = 0;
-
-                    // If any VESC IDs were gathered, consider scan complete
-                    for (uint8_t idn = 0; idn < VESC_CAN_ID_MAX; idn++)
+                    
+                    // Sort VESC IDs in ascending order, with non-IDs (zero) at the end
+                    for (uint8_t i = 1; i < VESC_CAN_ID_MAX; i++)
                     {
-                        if (vesc_can_ids[idn] != 0)
-                            can_scan_complete = 1;
+                        uint8_t key = vesc_can_ids[i];
+                        int8_t j = i - 1;
+
+                        while (j >= 0 &&
+                            (vesc_can_ids[j] == 0 ||
+                            (key != 0 && vesc_can_ids[j] > key)))
+                        {
+                            vesc_can_ids[j + 1] = vesc_can_ids[j];
+                            j--;
+                        }
+
+                        vesc_can_ids[j + 1] = key;
                     }
 
+                    // If there's at least one valid ID, the scan was successful
+                    if (vesc_id_count > 0)
+                    {
+                        esc_ctrl.esc_count = vesc_id_count;
+                        esc_ctrl.state = STATE_REQUEST_CFG_INIT; // move on to requesting configs
+                    }
                     next_ping_time = delayed_by_ms(get_absolute_time(), 5*1000);    // Don't scan again for 5 seconds
                 }
             }
+
+
             
             // Process comm requests into CAN request messages
             while (!comm_request_buf.is_empty())
@@ -799,7 +935,7 @@ void core1_entry()
                 // Abort if VESC CAN ID is not known yet
                 if (vesc_can_ids[0] == 0)
                     break;
-                cur_msg.id = (CAN_PACKET_PROCESS_SHORT_BUFFER << 8) | vesc_can_ids[0] | CAN2040_ID_EFF;
+                cur_msg.id = (CAN_PACKET_PROCESS_SHORT_BUFFER << 8) | request_msg.id | CAN2040_ID_EFF;
                 cur_msg.data[0] = display_can_id;
                 cur_msg.data[1] = 0;         
                 memcpy(&cur_msg.data[2], request_msg.msg, request_msg.length);
@@ -932,6 +1068,12 @@ void process_data(uint8_t *data, size_t len)
     uint8_t packet_id = data[idx++];
     static float prev_kph = 0;
     static absolute_time_t prev_time_sample = get_absolute_time();
+    volatile esc_log_data_t *esc_data;
+
+    if (esc_ctrl.esc_selected > 0 && esc_ctrl.esc_selected <= MAX_ESCS)
+        esc_data = &log_data.esc[esc_ctrl.esc_selected-1];
+    else
+        esc_data = &log_data.esc[0];
 
     switch (packet_id)
     {
@@ -942,51 +1084,37 @@ void process_data(uint8_t *data, size_t len)
             vesc_connected = 1; 
             mutex_enter_blocking(float_mutex);
 
-            //memcpy(get_values_response, data+5, len-5);
-
-            data_pt->ms_today = time_us_64() / 1000;
+            esc_data->ms_today = time_us_64() / 1000;
 
             // Unpack data from VESC response
-            data_pt->temp_mos = buffer_get_float16(data, 1e1, &idx);
-            data_pt->temp_motor = buffer_get_float16(data, 1e1, &idx);
-            data_pt->current_motor = buffer_get_float32(data, 1e2, &idx);
-            data_pt->current_in = buffer_get_float32(data, 1e2, &idx);
-            data_pt->id = buffer_get_float32(data, 1e2, &idx);
-            data_pt->iq = buffer_get_float32(data, 1e2, &idx);
-            data_pt->duty_now = buffer_get_float16(data, 1e3, &idx);
-            data_pt->rpm = buffer_get_float32(data, 1e0, &idx);
-            data_pt->v_in = buffer_get_float16(data, 1e1, &idx);
-            data_pt->amp_hours = buffer_get_float32(data, 1e4, &idx);
-            data_pt->amp_hours_charged = buffer_get_float32(data, 1e4, &idx);
-            data_pt->watt_hours = buffer_get_float32(data, 1e4, &idx);
-            data_pt->watt_hours_charged = buffer_get_float32(data, 1e4, &idx);
-            data_pt->tachometer = buffer_get_int32(data, &idx);
-            data_pt->tachometer_abs = buffer_get_int32(data, &idx);
-            data_pt->fault_code = (mc_fault_code)data[idx++];
-            data_pt->position = buffer_get_float32(data, 1e6, &idx);
-            data_pt->vesc_id = data[idx++];
-            data_pt->temp_mos_1 = buffer_get_float16(data, 1e1, &idx);
-            data_pt->temp_mos_2 = buffer_get_float16(data, 1e1, &idx);
-            data_pt->temp_mos_3 = buffer_get_float16(data, 1e1, &idx);
-            data_pt->vd = buffer_get_float32(data, 1e3, &idx);
-            data_pt->vq = buffer_get_float32(data, 1e3, &idx);
+            esc_data->temp_mos = buffer_get_float16(data, 1e1, &idx);
+            esc_data->temp_motor = buffer_get_float16(data, 1e1, &idx);
+            esc_data->current_motor = buffer_get_float32(data, 1e2, &idx);
+            esc_data->current_in = buffer_get_float32(data, 1e2, &idx);
+            esc_data->id = buffer_get_float32(data, 1e2, &idx);
+            esc_data->iq = buffer_get_float32(data, 1e2, &idx);
+            esc_data->duty_now = buffer_get_float16(data, 1e3, &idx);
+            esc_data->rpm = buffer_get_float32(data, 1e0, &idx);
+            esc_data->v_in = buffer_get_float16(data, 1e1, &idx);
+            esc_data->amp_hours_spent = buffer_get_float32(data, 1e4, &idx);
+            esc_data->amp_hours_charged = buffer_get_float32(data, 1e4, &idx);
+            esc_data->watt_hours_spent = buffer_get_float32(data, 1e4, &idx);
+            esc_data->watt_hours_charged = buffer_get_float32(data, 1e4, &idx);
+            esc_data->tachometer = buffer_get_int32(data, &idx);
+            esc_data->tachometer_abs = buffer_get_int32(data, &idx);
+            esc_data->fault_code = (mc_fault_code)data[idx++];
+            esc_data->position = buffer_get_float32(data, 1e6, &idx);
+            esc_data->vesc_id = data[idx++];
+            esc_data->temp_mos_1 = buffer_get_float16(data, 1e1, &idx);
+            esc_data->temp_mos_2 = buffer_get_float16(data, 1e1, &idx);
+            esc_data->temp_mos_3 = buffer_get_float16(data, 1e1, &idx);
+            esc_data->vd = buffer_get_float32(data, 1e3, &idx);
+            esc_data->vq = buffer_get_float32(data, 1e3, &idx);
 
             // Calculated values
             // Power
-            data_pt->p_in = data_pt->current_in * data_pt->v_in;
-            // Speed calculation
-            // TODO: change hardcode wheel diameter and get from vesc
-            // KPH = ERPM / Pole Pairs * wheel diameter(mm)/1000000 * PI * 60 min/hour
+            esc_data->p_in = esc_data->current_in * esc_data->v_in;
 
-            
-            // // do debug data here instead of getting from vesc
-            // data_pt->speed_kph = float(data_pt->rpm/23.0 * 660/1000000 * 3.1415 * 60);
-            // // average speed * time travelled * (kph * us to km conversion)
-            // average_speed = (prev_kph + data_pt->speed_kph)/2;
-            // time_us = absolute_time_diff_us(prev_time_sample,get_absolute_time());
-            // distance_travelled = (double)(average_speed * time_us/(3600)); // distance travelled as mm
-            // data_pt->odometer = (double)(data_pt->odometer +  distance_travelled/1000000.0); // convert distance_travelled to km and add to odo
-            // // double check proper math is done and not truncated due to data types
 
             //last byte is int8 status, but data_pt struct has no place for it
 
@@ -996,9 +1124,9 @@ void process_data(uint8_t *data, size_t len)
         case COMM_GET_DECODED_ADC:
             vesc_connected = 1; 
             mutex_enter_blocking(float_mutex);
-            data_pt->adc1_decoded = buffer_get_float32(data, 1e6, &idx);
+            esc_data->adc1_decoded = buffer_get_float32(data, 1e6, &idx);
             adc_v1 = buffer_get_float32(data, 1e6, &idx);
-            data_pt->adc2_decoded = buffer_get_float32(data, 1e6, &idx);
+            esc_data->adc2_decoded = buffer_get_float32(data, 1e6, &idx);
             adc_v2 = buffer_get_float32(data, 1e6, &idx);
             mutex_exit(float_mutex);
 
@@ -1006,9 +1134,11 @@ void process_data(uint8_t *data, size_t len)
 
         case COMM_GET_MCCONF_TEMP:
             vesc_connected = 1;         
-            config_received = 1;
-            /*
+            
+            // Indicate that config was received from the current ESC
+            esc_ctrl.esc_dc &= ~(1 << esc_ctrl.esc_selected);
 
+            /*
             All float32 unless specified
             0:  current_min_scale
             4:  current_max_scale
@@ -1045,19 +1175,19 @@ void process_data(uint8_t *data, size_t len)
         case COMM_GET_VALUES_SETUP_SELECTIVE:
             vesc_connected = 1;
 
-            // Selection mask
+            // Skip selection mask
             idx += 4;
             mutex_enter_blocking(float_mutex);   
             
             // Scale battery level to be within range of 0-100.0
-            data_pt->battery_level = std::max(0.0f, buffer_get_float16(data, 1e1, &idx));   
-            if (data_pt->battery_level > 100.0f)
-                data_pt->battery_level = 100.0f;
+            esc_data->battery_level = std::max(0.0f, buffer_get_float16(data, 1e1, &idx));   
+            if (esc_data->battery_level > 100.0f)
+                esc_data->battery_level = 100.0f;
 
             //DBG_PRINT("battery_level=%f\n", data_pt->battery_level);
             mutex_exit(float_mutex);  
-            // This is the last request packet response, so now we can save the data to the log file
-            do_logging = 1;            
+            // This is the last request packet response, so now we can mark this ESC's requests finished
+            esc_ctrl.state = STATE_ESC_DONE;
             break;
 
         /*

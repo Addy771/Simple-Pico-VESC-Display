@@ -50,7 +50,7 @@ typedef enum
     C1_ENTRY,
     C1_INIT_DONE,
     C1_WAIT_FLASH_MUTEX,
-    C1_GENERATE_REQUESTS,
+    C1_LOOP_TOP,
     C1_COMM_RECEIVE,
     C1_PROCESS_CAN_MSG,
     C1_TX_CAN_MSG,
@@ -73,7 +73,7 @@ static inline const char* core1_state_str(core1_status state)
         case C1_ENTRY:              return "C1_ENTRY";
         case C1_INIT_DONE:          return "C1_INIT_DONE";
         case C1_WAIT_FLASH_MUTEX:   return "C1_WAIT_FLASH_MUTEX";
-        case C1_GENERATE_REQUESTS:  return "C1_GENERATE_REQUESTS";
+        case C1_LOOP_TOP:           return "C1_LOOP_TOP";
         case C1_COMM_RECEIVE:       return "C1_COMM_RECEIVE";
         case C1_PROCESS_CAN_MSG:    return "C1_PROCESS_CAN_MSG";
         case C1_TX_CAN_MSG:         return "C1_TX_CAN_MSG";
