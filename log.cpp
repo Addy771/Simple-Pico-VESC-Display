@@ -16,31 +16,27 @@
 extern page_controller page_ctrl;
 uint8_t sd_status = SD_NOT_PRESENT;
 volatile log_data_combined_t log_data;
-
-// When adding another value, update append_data_pt() and log.hpp as well
-const char csv_head[] = "ms_today,input_voltage,temp_mos_max,temp_mos_1,temp_mos_2,temp_mos_3,"
-                        "temp_motor,current_motor,current_in,d_axis_current,q_axis_current,"
-                        "erpm,duty_cycle,amp_hours_used,amp_hours_charged,watt_hours_used,"
-                        "watt_hours_charged,tachometer,tachometer_abs,encoder_position,fault_code,"
-                        "vesc_id,d_axis_voltage,q_axis_voltage,input_power,speed_kph,adc1_decoded,adc2_decoded,odometer\n";
-
 char log_filename[30] = "";
 
 
 // Write the csv column names depending on how many ESCs are connected
-void generate_csv_head(FIL *log_file, uint8_t esc_count)
+// Return value will have sign bit set if any writes encountered an error
+int32_t generate_csv_head(FIL *log_file, uint8_t esc_count)
 {
+    int32_t result = 0;
+
     #define CSV_COMMON_HEADER(type, name)   \
-        f_printf(log_file, #name ",");
+        result |= f_printf(log_file, #name ",");
 
     #define CSV_ESC_HEADER(type, name)  \
         for (uint8_t esc = 0; esc < esc_count; esc++)   \
-            f_printf(log_file, "ESC%d_%s", esc + 1, #name);
+            result |= f_printf(log_file, "ESC%d_%s", esc + 1, #name);
 
     COMMON_LOG_FIELDS(CSV_COMMON_HEADER)
     ESC_LOG_FIELDS(CSV_ESC_HEADER)
 
-    f_printf(log_file, "\n");
+    result |= f_printf(log_file, "\n");
+    return result;
 }
 
 
@@ -50,19 +46,23 @@ void generate_csv_head(FIL *log_file, uint8_t esc_count)
 
 
 // Write a single row of data values depending on how many ESCs are connected
-void write_data_row(FIL *log_file, uint8_t esc_count)
+// Return value will have sign bit set if any writes encountered an error
+int32_t write_data_row(FIL *log_file, uint8_t esc_count)
 {
+    int32_t result = 0;
+
     #define CSV_COMMON_VALUE(type, name)    \
-        f_printf(log_file, FORMAT_##type, log_data.common.name);
+        result |= f_printf(log_file, FORMAT_##type, log_data.common.name);
 
     #define CSV_ESC_VALUE(type, name)   \
         for (uint8_t esc = 0; esc < esc_count; esc++)   \
-            f_printf(log_file, FORMAT_##type, log_data.esc[esc].name);
+            result |= f_printf(log_file, FORMAT_##type, log_data.esc[esc].name);
 
     COMMON_LOG_FIELDS(CSV_COMMON_VALUE)
     ESC_LOG_FIELDS(CSV_ESC_VALUE)
 
-    f_printf(log_file, "\n");
+    result |= f_printf(log_file, "\n");
+    return result;
 }
 
 
@@ -303,16 +303,14 @@ FRESULT create_log_file()
         return fr;
     }    
 
-    uint32_t bytes_written;
+    int32_t write_result = generate_csv_head(&log_fil, esc_ctrl.esc_count);
 
-    fr = f_write(&log_fil, csv_head, strlen(csv_head), &bytes_written);
-
-    if (fr != FR_OK || bytes_written != strlen(csv_head))
+    if (write_result < 0)
     {
         sd_status = SD_ERROR;
-        DBG_PRINT("SD write failed!\n%s\n", FRESULT_str(fr));
-        DBG_PRINT("%d/%d bytes written.\n", bytes_written, sizeof(csv_head));
-        return fr;
+        DBG_PRINT("SD write failed!\n");
+        DBG_PRINT("Error while writing CSV columns.\n");
+        return FR_DISK_ERR;
     }        
 
     f_close(&log_fil);
@@ -350,14 +348,9 @@ FRESULT append_data_pt(log_data_t *data)
     }    
 
     // Write out one row worth of data
-    uint16_t bytes_written;
-    f_printf(&log_fil, "%d,%f,%f,%f,%f,%f,", data->ms_today, data->v_in, data->temp_mos, data->temp_mos_1, data->temp_mos_2, data->temp_mos_3);
-    f_printf(&log_fil, "%f,%f,%f,%f,%f,", data->temp_motor, data->current_motor, data->current_in, data->id, data->iq);
-    f_printf(&log_fil, "%f,%f,%f,%f,%f,", data->rpm, data->duty_now, data->amp_hours, data->amp_hours_charged, data->watt_hours);
-    f_printf(&log_fil, "%f,%d,%d,%f,%d,", data->watt_hours_charged, data->tachometer, data->tachometer_abs, data->position, data->fault_code);
-    bytes_written = f_printf(&log_fil, "%d,%f,%f,%f,%f,%f,%f,%f\n", data->vesc_id, data->vd, data->vq, data->p_in, data->speed_kph, data->adc1_decoded, data->adc2_decoded,data->odometer);
+    int32_t write_result = write_data_row(&log_fil, esc_ctrl.esc_count);
 
-    if (bytes_written < 0)
+    if (write_result < 0)
     {
         sd_status = SD_ERROR;
         DBG_PRINT("f_printf() failed during write attempt!\n");

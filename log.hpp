@@ -64,7 +64,7 @@ typedef struct
 // Log data fields are defined with an X macro to generate the necessary structures
 #define COMMON_LOG_FIELDS(X)    \
     X(float, p_in_total)    \
-    X(float, speed_kph)    \
+    X(float, speed_avg)    \
     X(float, odometer)    
 
 
@@ -138,6 +138,6 @@ FRESULT init_filesystem();
 FRESULT create_log_file();
 FRESULT append_data_pt(log_data_t *data);
 void print_and_log(const char *format, ...);
-void generate_csv_head(FIL *log_file, uint8_t esc_count);
-void write_data_row(FIL *log_file, uint8_t esc_count);
+int32_t generate_csv_head(FIL *log_file, uint8_t esc_count);
+int32_t write_data_row(FIL *log_file, uint8_t esc_count);
 #endif                

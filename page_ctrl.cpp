@@ -108,7 +108,6 @@ float calc_speed_kph(float erpm)
     float speed_m_per_s = mech_rps * circumference;
     float speed_kph = speed_m_per_s * 3.6f; // speed_m_per_s * 3600 seconds / 1000m
     return speed_kph;
-
 }
 
 
@@ -418,9 +417,7 @@ void page_controller::update(void)
 
     v_in_smoothed.update(esc_data.v_in);
 
-    // raw_speed_kph = calc_speed_kph();
-    // esc_data.speed_kph = raw_speed_kph;
-    speed_smoothed.update(raw_speed_kph);
+    speed_smoothed.update(log_data.common.speed_avg);
     motor_amps_avg.update(fabs(esc_data.current_motor)); 
     batt_amps_avg.update(fabs(esc_data.current_in));
 
@@ -431,28 +428,28 @@ void page_controller::update(void)
     // Distance = avg Speed * time
     int64_t time_between_odometer_check_ms = absolute_time_diff_us(last_odometer_count, current_time)/1000;
 
-    static float prev_kph_for_odometer = 0;
-    float average_speed = (abs(raw_speed_kph) + prev_kph_for_odometer)/2;
-    float time_hours = time_between_odometer_check_ms / (3600.0 * 1000.0);   // /3600.0/1000.0; // convert kph * ms to km (odo)
+    static float prev_speed_for_odometer = 0;
+    float average_speed = (abs(log_data.common.speed_avg) + prev_speed_for_odometer)/2;
+    float time_hours = time_between_odometer_check_ms / (3600.0 * 1000.0);   
     float distance_travelled = average_speed * time_hours;
-    esc_data.odometer += distance_travelled;
+    log_data.common.odometer += distance_travelled;
     nv_settings.data.trip_a += distance_travelled;
     nv_settings.data.trip_b += distance_travelled;
     session_distance += distance_travelled;
-    prev_kph_for_odometer = raw_speed_kph;
+    prev_speed_for_odometer = log_data.common.speed_avg;
     last_odometer_count = current_time;
-    wh_used += time_hours * esc_data.p_in;
+    wh_used += time_hours * log_data.common.p_in_total;
 
     // Decide when odometer and trip counts need to be saved
     static absolute_time_t last_odometer_store_time = get_absolute_time();
-    static float last_odometer_store_value = esc_data.odometer;
+    static float last_odometer_store_value = log_data.common.odometer;
 
     if ((absolute_time_diff_us(last_odometer_store_time, current_time)/1e6) >= ODOMETER_WRITE_INTERVAL_S \
-    && (esc_data.odometer - last_odometer_store_value) >= (ODOMETER_WRITE_DISTANCE_M / 1000.0f))
+    && (log_data.common.odometer - last_odometer_store_value) >= (ODOMETER_WRITE_DISTANCE_M / 1000.0f))
     {
         crash_info.core0_state = C0_PAGE_UPDATE_FLASH;
-        nv_settings.data.odometer = esc_data.odometer;
-        last_odometer_store_value = esc_data.odometer;
+        nv_settings.data.odometer = log_data.common.odometer;
+        last_odometer_store_value = log_data.common.odometer;
         mutex_exit(&float_mutex);   // Release float lock in case other core is waiting for it
         last_odometer_store_time = current_time;
 
@@ -460,7 +457,7 @@ void page_controller::update(void)
         crash_info.core0_state = C0_PAGE_FLASH_STORE;
         nv_settings.store_data();
 
-        DBG_PRINT("Stored odometer value: %.1f km at page %d, block %d\n", esc_data.odometer, nv_settings.page_id, nv_settings.block_id);
+        DBG_PRINT("Stored odometer value: %.1f km at page %d, block %d\n", log_data.common.odometer, nv_settings.page_id, nv_settings.block_id);
         mutex_enter_blocking(&float_mutex);
     }
 
@@ -543,7 +540,6 @@ void page_controller::log_write_string(char *log_str)
 // Call the draw function for the current page
 void page_controller::draw_page(void)
 {
-    //page_fn[page_idx]();
     current_page->draw_fn();
 }
 
@@ -740,7 +736,11 @@ void page_controller::draw_speed_bar(uint8_t x, uint8_t y, float speed)
 
     // Draw axis marker lines and label texts
     u8g2_SetFont(&u8g2, u8g2_font_logisoso16_tr);
-    draw_string(x+15, y-axis_label_height-18, "kph");   // Speed unit
+    // Speed unit text
+    if (nv_settings.get_flag(USE_MPH))
+        draw_string(x+15, y-axis_label_height-18, "mph");
+    else
+        draw_string(x+15, y-axis_label_height-18, "kph");
 
     u8g2_SetFont(&u8g2, u8g2_font_t0_11_te);
     axis_text_y = y - axis_label_height + axis_tick_height + 2 + u8g2_GetAscent(&u8g2);

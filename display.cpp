@@ -575,10 +575,16 @@ void generate_requests(uint8_t id)
 void calc_common_values(void)
 {
     uint8_t escs_active = 0;
+    float speed_sum_m_per_s = 0.0f;
+    uint8_t pole_pairs;
+    float circumference;
+    float mech_rpm;
+    float mech_rps;
+    float speed_m_per_s;
     
     mutex_enter_blocking(float_mutex);
 
-    log_data.common.p_in_total = 0.0;
+    log_data.common.p_in_total = 0.0f;
 
     for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
     {
@@ -590,9 +596,27 @@ void calc_common_values(void)
             // Sum input power of each ESC  
             log_data.common.p_in_total += log_data.esc[esc_n].p_in; 
 
-            // Calculate speed for each wheel and average the values
-
+            // Calculate and sum speed in meters per second
+            pole_pairs = log_data.config[esc_n].motor_poles / 2;
+            circumference = log_data.config[esc_n].wheel_diameter * M_PI;
+            mech_rpm = static_cast<float>(log_data.esc[esc_n].rpm) / pole_pairs;
+            mech_rps = mech_rpm / 60.0f;
+            speed_sum_m_per_s += mech_rps * circumference;
         }
+    }
+
+    if (escs_active != 0)
+    {
+        speed_sum_m_per_s /= escs_active;
+
+        if (page_ctrl.nv_settings.get_flag(USE_MPH))
+            log_data.common.speed_avg = speed_sum_m_per_s * 2.23694f;   // speed_m_per_s * (3600 seconds / 1609.34m)
+        else
+            log_data.common.speed_avg = speed_sum_m_per_s * 3.6f;       // speed_m_per_s * (3600 seconds / 1000m)
+    }
+    else
+    {
+        log_data.common.speed_avg = 0.0f;
     }
 
 
@@ -746,8 +770,8 @@ void core1_entry()
                 {
                     // All connected ESCs polled
                     esc_ctrl.esc_selected = 0;
-                    esc_ctrl.state = STATE_STANDBY;  
-                    ////////// do common data calculations
+                    esc_ctrl.state = STATE_DO_LOGGING;  
+                    calc_common_values();
                     do_logging = 1;                  
                 }
                 break;
@@ -998,11 +1022,8 @@ void core1_entry()
         // CAN gets disabled during SD i/o so CAN interrupts don't affect log writes
 
         // Compute speed in kph
-        crash_info.core1_state = C1_LOG_PREP_DATA;
-        mutex_enter_blocking(float_mutex);        
-        raw_speed_kph = calc_speed_kph(page_ctrl.esc_data.rpm);
-        page_ctrl.esc_data.speed_kph = raw_speed_kph;    
-        mutex_exit(float_mutex);    
+        // crash_info.core1_state = C1_LOG_PREP_DATA;
+   
 
         crash_info.core1_state = C1_LOG_SD_CHECK;
         // Check if SD card was removed
@@ -1042,10 +1063,10 @@ void core1_entry()
 
         }
         // Try to save data to log, even if there was an error previously
-        else if(do_logging && vesc_connected && (sd_status == SD_PRESENT || sd_status == SD_ERROR))
+        else if(esc_ctrl.state == STATE_DO_LOGGING && (sd_status == SD_PRESENT || sd_status == SD_ERROR))
         {
             crash_info.core1_state = C1_LOG_SAVE_DATA;
-            do_logging = 0;
+            esc_ctrl.state = STATE_STANDBY;
             can2040_stop(&cbus);
 
             pt_log_write.start();               
@@ -1156,19 +1177,22 @@ void process_data(uint8_t *data, size_t len)
             */
             mutex_enter_blocking(float_mutex);  
 
-            idx = 24+1;
-            watt_min = buffer_get_float32_auto(data, &idx);
-            watt_max = buffer_get_float32_auto(data, &idx);
+            // idx = 24+1;
+            // watt_min = buffer_get_float32_auto(data, &idx);
+            // watt_max = buffer_get_float32_auto(data, &idx);
 
             idx = 40+1;  
-            motor_poles = data[idx++];
-
-            gear_ratio = buffer_get_float32_auto(data, &idx);
-            wheel_diameter = buffer_get_float32_auto(data, &idx);
-            DBG_PRINT("Received ESC motor config:\n");
-            DBG_PRINT("%d poles, %.2f gear ratio, \n%.2fmm wheel diameter\n",
-                motor_poles, gear_ratio, wheel_diameter*1000);
-            DBG_PRINT("watt_min: %.0f, watt_max: %.0f\n", watt_min, watt_max);
+            log_data.config[esc_ctrl.esc_selected].motor_poles = data[idx++];
+            log_data.config[esc_ctrl.esc_selected].gear_ratio = buffer_get_float32_auto(data, &idx);
+            log_data.config[esc_ctrl.esc_selected].wheel_diameter = buffer_get_float32_auto(data, &idx);
+            DBG_PRINT("Received motor config of ESC %d:\n", esc_ctrl.esc_selected);
+            DBG_PRINT(
+                "%d poles, %.2f gear ratio, \n%.2fmm wheel diameter\n",
+                log_data.config[esc_ctrl.esc_selected].motor_poles, 
+                log_data.config[esc_ctrl.esc_selected].gear_ratio,  
+                log_data.config[esc_ctrl.esc_selected].wheel_diameter*1000 
+            );
+            //DBG_PRINT("watt_min: %.0f, watt_max: %.0f\n", watt_min, watt_max);
             mutex_exit(float_mutex);            
             break;
 
