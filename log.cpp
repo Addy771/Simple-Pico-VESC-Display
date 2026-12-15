@@ -13,10 +13,15 @@
 
 #include <cstdarg>
 
+#define STR_BUF_LEN 1024    // Length of string buffer which holds a single line of log data text
+
 extern page_controller page_ctrl;
 uint8_t sd_status = SD_NOT_PRESENT;
 volatile log_data_combined_t log_data;
 char log_filename[30] = "";
+char log_row[STR_BUF_LEN] = "";
+sd_card_t *pSD = sd_get_by_num(0);
+FIL csv_file;
 
 
 // Write the csv column names depending on how many ESCs are connected
@@ -30,7 +35,7 @@ int32_t generate_csv_head(FIL *log_file, uint8_t esc_count)
 
     #define CSV_ESC_HEADER(type, name)  \
         for (uint8_t esc = 0; esc < esc_count; esc++)   \
-            result |= f_printf(log_file, "ESC%d_%s", esc + 1, #name);
+            result |= f_printf(log_file, "ESC%d_%s" ",", esc + 1, #name);
 
     COMMON_LOG_FIELDS(CSV_COMMON_HEADER)
     ESC_LOG_FIELDS(CSV_ESC_HEADER)
@@ -41,28 +46,33 @@ int32_t generate_csv_head(FIL *log_file, uint8_t esc_count)
 
 
 #define FORMAT_float            "%.3f,"
+#define FORMAT_uint32_t         "%d,"
 #define FORMAT_int32_t          "%d,"
 #define FORMAT_mc_fault_code    "%d,"
 
 
 // Write a single row of data values depending on how many ESCs are connected
 // Return value will have sign bit set if any writes encountered an error
-int32_t write_data_row(FIL *log_file, uint8_t esc_count)
+FRESULT write_data_row(FIL *log_file, uint8_t esc_count)
 {
-    int32_t result = 0;
+    FRESULT fr;
+    uint32_t bytes_to_write = 0;
+    uint32_t bytes_written;
 
     #define CSV_COMMON_VALUE(type, name)    \
-        result |= f_printf(log_file, FORMAT_##type, log_data.common.name);
+        bytes_to_write += snprintf(log_row + bytes_to_write, STR_BUF_LEN - bytes_to_write, FORMAT_##type, log_data.common.name);
 
     #define CSV_ESC_VALUE(type, name)   \
         for (uint8_t esc = 0; esc < esc_count; esc++)   \
-            result |= f_printf(log_file, FORMAT_##type, log_data.esc[esc].name);
+            bytes_to_write += snprintf(log_row + bytes_to_write, STR_BUF_LEN - bytes_to_write, FORMAT_##type, log_data.esc[esc].name);
 
     COMMON_LOG_FIELDS(CSV_COMMON_VALUE)
     ESC_LOG_FIELDS(CSV_ESC_VALUE)
 
-    result |= f_printf(log_file, "\n");
-    return result;
+    bytes_to_write += snprintf(log_row + bytes_to_write, STR_BUF_LEN - bytes_to_write, "\n");
+
+    fr = f_write(log_file, log_row, bytes_to_write, &bytes_written);
+    return fr;
 }
 
 
@@ -281,9 +291,6 @@ FRESULT init_filesystem()
 /// @return FRESULT of file operations
 FRESULT create_log_file()
 {
-    sd_card_t *pSD = sd_get_by_num(0);
-    FIL log_fil;
-
     // Try to mount SD card
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);    
 
@@ -294,27 +301,36 @@ FRESULT create_log_file()
         return fr;
     }
 
-    fr = f_open(&log_fil, log_filename, FA_WRITE | FA_CREATE_ALWAYS);
+    fr = f_open(&csv_file, log_filename, FA_WRITE | FA_CREATE_ALWAYS);
 
     if (fr != FR_OK)
     {
         sd_status = SD_ERROR;
         DBG_PRINT("SD open failed during write attempt!\n%s\n", FRESULT_str(fr));
+        f_unmount(pSD->pcName);        
         return fr;
     }    
 
-    int32_t write_result = generate_csv_head(&log_fil, esc_ctrl.esc_count);
+    int32_t write_result = generate_csv_head(&csv_file, esc_ctrl.esc_count);
 
     if (write_result < 0)
     {
         sd_status = SD_ERROR;
         DBG_PRINT("SD write failed!\n");
         DBG_PRINT("Error while writing CSV columns.\n");
+        f_close(&csv_file);
+        f_unmount(pSD->pcName);        
         return FR_DISK_ERR;
     }        
 
-    f_close(&log_fil);
-    f_unmount(pSD->pcName);
+    fr = f_sync(&csv_file);
+
+    if (fr != FR_OK)
+    {
+        sd_status = SD_ERROR;
+        DBG_PRINT("Failed to sync log creation!\n%s\n", FRESULT_str(fr));   
+        return fr;
+    }       
 
     return 0;
 
@@ -325,41 +341,24 @@ FRESULT create_log_file()
 /// @return 
 FRESULT append_data_pt(log_data_t *data)
 {
-    sd_card_t *pSD = sd_get_by_num(0);
-    FIL log_fil;
-
-    // Try to mount SD card
-    FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);    
-
-    if (fr != FR_OK)
-    {
-        sd_status = SD_ERROR;
-        DBG_PRINT("f_mount() failed during write attempt!\n%s\n", FRESULT_str(fr));
-        return fr;
-    }
-
-    fr = f_open(&log_fil, log_filename, FA_WRITE | FA_OPEN_APPEND);
-
-    if (fr != FR_OK)
-    {
-        sd_status = SD_ERROR;
-        DBG_PRINT("f_open() failed during write attempt!\n%s\n", FRESULT_str(fr));
-        return fr;
-    }    
-
     // Write out one row worth of data
-    int32_t write_result = write_data_row(&log_fil, esc_ctrl.esc_count);
+    FRESULT fr = write_data_row(&csv_file, esc_ctrl.esc_count);
 
-    if (write_result < 0)
+    if (fr != FR_OK)
     {
         sd_status = SD_ERROR;
-        DBG_PRINT("f_printf() failed during write attempt!\n");
-        return FR_DISK_ERR;
+        DBG_PRINT("Failed to write log data row!\n%s\n", FRESULT_str(fr));
+        return fr;
     }    
 
+    fr = f_sync(&csv_file);
 
-    f_close(&log_fil);
-    f_unmount(pSD->pcName);
+    if (fr != FR_OK)
+    {
+        sd_status = SD_ERROR;
+        DBG_PRINT("Failed to sync write data!\n%s\n", FRESULT_str(fr));   
+        return fr;
+    }        
 
     sd_status = SD_PRESENT; // No problems encountered
     return 0;

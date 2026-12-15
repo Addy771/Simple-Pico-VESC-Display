@@ -230,6 +230,7 @@ page_controller::page_controller(void)
 
 
     current_page = &page_main;  // Set first page to be shown on startup
+    current_page = &page_log;
     new_page = 1;
 
     // If multi mode was previously enabled, change main page to the multi ESC version

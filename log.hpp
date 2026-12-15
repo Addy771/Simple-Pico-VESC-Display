@@ -18,6 +18,8 @@ void print_and_log(const char* format, ...);
 typedef enum 
 {
     SD_NOT_PRESENT,
+    SD_INIT_FILESYSTEM,
+    SD_CREATE_LOG,
     SD_PRESENT,
     SD_ERROR
 } sd_state;
@@ -65,7 +67,8 @@ typedef struct
 #define COMMON_LOG_FIELDS(X)    \
     X(float, p_in_total)    \
     X(float, speed_avg)    \
-    X(float, odometer)    
+    X(float, odometer)      \
+    X(uint32_t, time_ms)    
 
 
 #define ESC_LOG_FIELDS(X)    \
@@ -139,5 +142,5 @@ FRESULT create_log_file();
 FRESULT append_data_pt(log_data_t *data);
 void print_and_log(const char *format, ...);
 int32_t generate_csv_head(FIL *log_file, uint8_t esc_count);
-int32_t write_data_row(FIL *log_file, uint8_t esc_count);
+FRESULT write_data_row(FIL *log_file, uint8_t esc_count);
 #endif                

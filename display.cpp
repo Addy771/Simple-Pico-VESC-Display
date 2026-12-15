@@ -603,6 +603,11 @@ void calc_common_values(void)
             mech_rps = mech_rpm / 60.0f;
             speed_sum_m_per_s += mech_rps * circumference;
         }
+        else
+        {
+            // Current ESC didn't respond, clear its data
+            log_data.esc[esc_n] = {0};
+        }
     }
 
     if (escs_active != 0)
@@ -618,9 +623,9 @@ void calc_common_values(void)
     {
         log_data.common.speed_avg = 0.0f;
     }
-
-
     mutex_exit(float_mutex);  
+
+    log_data.common.time_ms = get_absolute_time() / 1000;
 }
 
 
@@ -736,8 +741,10 @@ void core1_entry()
                 // If it's time to get the next set of sample data, move the state machine out of standby
                 if (time_reached(next_sample) && esc_ctrl.esc_selected == 0)
                 {
-                    next_sample = delayed_by_ms(next_sample, 1000 / LOG_SAMPLE_RATE);        
-                    esc_ctrl.esc_selected = 1;
+                    // Advance deadline until it is in the future
+                    do {
+                        next_sample = delayed_by_ms(next_sample, 1000 / LOG_SAMPLE_RATE);
+                    } while (time_reached(next_sample)); 
                     esc_ctrl.state = STATE_ESC_RQ;
                     esc_ctrl.esc_dc = 0;    // Clear all disconnect flags
                 }
@@ -745,22 +752,23 @@ void core1_entry()
                 
             case STATE_ESC_RQ:
                 esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS);
-                generate_requests(vesc_can_ids[esc_ctrl.esc_selected-1]);
+                generate_requests(vesc_can_ids[esc_ctrl.esc_selected]);
                 esc_ctrl.state = STATE_ESC_WAIT;
                 break;
 
             case STATE_ESC_WAIT:
                 // If responses are received, process_data() will advance the state machine
                 // If responses weren't received before the timeout, indicate which ESC didn't respond and proceed
-                if (time_reached(esc_ctrl.timeout))
-                {
-                    esc_ctrl.esc_dc |= (1 << esc_ctrl.esc_selected);
-                    esc_ctrl.state = STATE_ESC_DONE;
-                }
+                // if (time_reached(esc_ctrl.timeout))
+                // {
+                //     esc_ctrl.esc_dc |= (1 << esc_ctrl.esc_selected);
+                //     esc_ctrl.state = STATE_ESC_DONE;
+                //     DBG_PRINT("ESC %d timed out.\n", esc_ctrl.esc_selected);
+                // }
                 break;
 
             case STATE_ESC_DONE:
-                if (esc_ctrl.esc_selected < esc_ctrl.esc_count)
+                if (esc_ctrl.esc_selected != (esc_ctrl.esc_count - 1))
                 {
                     // Set up for the next ESC to be polled
                     esc_ctrl.esc_selected++;
@@ -802,12 +810,13 @@ void core1_entry()
                 request_msg.id = vesc_can_ids[esc_ctrl.esc_selected]; 
                 comm_request_buf.push(request_msg);      
                 
-                esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS);
+                esc_ctrl.state = STATE_REQUEST_CFG_WAIT;
+                esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS*3);
                 break;
 
             case STATE_REQUEST_CFG_WAIT:
                 // If DC flag was cleared, config was received
-                if ((esc_ctrl.esc_dc & (1 << esc_ctrl.esc_selected) == 0))
+                if ((esc_ctrl.esc_dc & (1 << esc_ctrl.esc_selected)) == 0)
                 {
                     if (esc_ctrl.esc_selected == (esc_ctrl.esc_count - 1))
                     {
@@ -825,6 +834,14 @@ void core1_entry()
                 else if (time_reached(esc_ctrl.timeout))
                 {
                     // ESC did not respond in time, restart request process
+                    DBG_PRINT("ESC %d didn't provide configuration in time\n", esc_ctrl.esc_selected);
+                    DBG_PRINT("ESC flags: 0b%d%d%d%d%d\n",
+                        (esc_ctrl.esc_dc & 0x10),
+                        (esc_ctrl.esc_dc & 0x08),
+                        (esc_ctrl.esc_dc & 0x04),
+                        (esc_ctrl.esc_dc & 0x02),
+                        (esc_ctrl.esc_dc & 0x01)
+                    );
                     esc_ctrl.state = STATE_REQUEST_CFG_INIT;
                 }
                 break;
@@ -871,8 +888,6 @@ void core1_entry()
             }
 
             // If it's time to poll ESC and an ESC ID is known, send out requests for data
-            //if (vesc_id_count != 0 && (next_sample + (100000 / LOG_SAMPLE_RATE)) < get_absolute_time())
-            //if(vesc_id_count != 0 && !comm_request_buf.is_empty())
 
 
             // Decide on an ID for the display if one isn't known already  
@@ -944,6 +959,7 @@ void core1_entry()
                     {
                         esc_ctrl.esc_count = vesc_id_count;
                         esc_ctrl.state = STATE_REQUEST_CFG_INIT; // move on to requesting configs
+                        DBG_PRINT("CAN bus scan found %d ESCs.\n", esc_ctrl.esc_count);
                     }
                     next_ping_time = delayed_by_ms(get_absolute_time(), 5*1000);    // Don't scan again for 5 seconds
                 }
@@ -1024,60 +1040,117 @@ void core1_entry()
         // Compute speed in kph
         // crash_info.core1_state = C1_LOG_PREP_DATA;
    
-
-        crash_info.core1_state = C1_LOG_SD_CHECK;
-        // Check if SD card was removed
-        if ((sd_status == SD_PRESENT || sd_status == SD_ERROR) 
-#ifndef SD_CARD_POLLING
-            && gpio_get(SD_DETECT_GPIO)
-#endif    
-        )
+        switch (sd_status)
         {
-            sd_status = SD_NOT_PRESENT;
+            case SD_NOT_PRESENT:
+                // If SD_DETECT_GPIO == 0 an SD card is connected
+                if (gpio_get(SD_DETECT_GPIO) == 0)
+                {
+                    sd_status = SD_INIT_FILESYSTEM;
+                }       
+                break;
+
+            case SD_INIT_FILESYSTEM:
+                sd_last_attempt = get_absolute_time();
+                DBG_PRINT(/*"\033[2J\033[H"*/ "FILESYSTEM INIT\n");
+
+                can2040_stop(&cbus);            
+                result = init_filesystem();
+                can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO); 
+
+                DBG_PRINT("init_filesystem(): %s\n", FRESULT_str(result));
+
+                if (result == FR_OK)
+                {
+                    sd_status = SD_CREATE_LOG;
+                    sleep_ms(1);            
+                }    
+                break;
+
+            case SD_CREATE_LOG:
+                // Only create log after ESC discovery is done
+                if (esc_ctrl.state == STATE_DO_LOGGING)
+                {
+                    can2040_stop(&cbus); 
+                    result = create_log_file();    
+                    can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);           
+                    
+                    DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
+                    if (result == FR_OK)
+                    {
+                        sd_status = SD_PRESENT;
+                        sleep_ms(1);            
+                    }     
+                }        
+                break;
+
+            case SD_ERROR:
+            case SD_PRESENT:
+                // Check if SD card was removed
+                if (gpio_get(SD_DETECT_GPIO))
+                {
+                    sd_status = SD_NOT_PRESENT;
+                }
+
+                if (esc_ctrl.state == STATE_DO_LOGGING)
+                {
+                    crash_info.core1_state = C1_LOG_SAVE_DATA;
+                    can2040_stop(&cbus);
+                    pt_log_write.start();               
+                    result = append_data_pt(data_pt);    
+                    pt_log_write.stop(); 
+                    can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
+
+                    if (result != FR_OK)
+                        DBG_PRINT("append_data_pt(): %s\n", FRESULT_str(result));     
+                }
+                break;
         }
 
-        // If SD_DETECT_GPIO == 0 an SD card is connected
-        else if (sd_status == SD_NOT_PRESENT 
-#ifndef SD_CARD_POLLING            
-            && gpio_get(SD_DETECT_GPIO) == 0
-#else
-            // Attempt to mount SD card periodically (10M microseconds = 10s)
-            && (sd_last_attempt + 10e6) < get_absolute_time()
-#endif
-            
-        )
-        {
-            sd_last_attempt = get_absolute_time();
-            DBG_PRINT(/*"\033[2J\033[H"*/ "FILESYSTEM INIT\n");
-            can2040_stop(&cbus);            
-            result = init_filesystem();
-
-            DBG_PRINT("init_filesystem(): %s\n", FRESULT_str(result));
-            sleep_ms(1);
-
-            result = create_log_file();    
-            can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);           
-            
-            DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
-            sleep_ms(1);
-
-        }
-        // Try to save data to log, even if there was an error previously
-        else if(esc_ctrl.state == STATE_DO_LOGGING && (sd_status == SD_PRESENT || sd_status == SD_ERROR))
-        {
-            crash_info.core1_state = C1_LOG_SAVE_DATA;
+        // Whether or not logging was possible, return to standby so next data requests can begin
+        if (esc_ctrl.state == STATE_DO_LOGGING)
             esc_ctrl.state = STATE_STANDBY;
-            can2040_stop(&cbus);
 
-            pt_log_write.start();               
-            result = append_data_pt(data_pt);    
-            pt_log_write.stop(); 
+        //crash_info.core1_state = C1_LOG_SD_CHECK;
+        // Check if SD card was removed
+        // if ((sd_status == SD_PRESENT || sd_status == SD_ERROR) && gpio_get(SD_DETECT_GPIO))
+        // {
+        //     sd_status = SD_NOT_PRESENT;
+        // }
+        // // If SD_DETECT_GPIO == 0 an SD card is connected
+        // else if (sd_status == SD_NOT_PRESENT && gpio_get(SD_DETECT_GPIO) == 0)
+        // {
+        //     sd_last_attempt = get_absolute_time();
+        //     DBG_PRINT(/*"\033[2J\033[H"*/ "FILESYSTEM INIT\n");
+        //     can2040_stop(&cbus);            
+        //     result = init_filesystem();
+
+        //     DBG_PRINT("init_filesystem(): %s\n", FRESULT_str(result));
+        //     sleep_ms(1);
+
+        //     result = create_log_file();    
+        //     can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);           
+            
+        //     DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
+        //     sleep_ms(1);
+
+        // }
+        // Try to save data to log, even if there was an error previously
+        // else if(esc_ctrl.state == STATE_DO_LOGGING && (sd_status == SD_PRESENT || sd_status == SD_ERROR))
+        // {
+        //     crash_info.core1_state = C1_LOG_SAVE_DATA;
+        //     esc_ctrl.state = STATE_STANDBY;
+        //     can2040_stop(&cbus);
+
+        //     pt_log_write.start();               
+        //     result = append_data_pt(data_pt);    
+        //     pt_log_write.stop(); 
                        
-            can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
+        //     can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
 
-            if (result != FR_OK)
-                DBG_PRINT("append_data_pt(): %s\n", FRESULT_str(result));            
-        } 
+        //     if (result != FR_OK)
+        //         DBG_PRINT("append_data_pt(): %s\n", FRESULT_str(result));            
+        // } 
     }
 }
 
@@ -1091,8 +1164,8 @@ void process_data(uint8_t *data, size_t len)
     static absolute_time_t prev_time_sample = get_absolute_time();
     volatile esc_log_data_t *esc_data;
 
-    if (esc_ctrl.esc_selected > 0 && esc_ctrl.esc_selected <= MAX_ESCS)
-        esc_data = &log_data.esc[esc_ctrl.esc_selected-1];
+    if (esc_ctrl.esc_selected >= 0 && esc_ctrl.esc_selected < MAX_ESCS)
+        esc_data = &log_data.esc[esc_ctrl.esc_selected];
     else
         esc_data = &log_data.esc[0];
 
