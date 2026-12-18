@@ -17,7 +17,8 @@
 
 extern page_controller page_ctrl;
 uint8_t sd_status = SD_NOT_PRESENT;
-volatile log_data_combined_t log_data;
+log_data_combined_t log_data[2];
+double_buf_ctrl_t log_ctrl;
 char log_filename[30] = "";
 char log_row[STR_BUF_LEN] = "";
 sd_card_t *pSD = sd_get_by_num(0);
@@ -53,18 +54,18 @@ int32_t generate_csv_head(FIL *log_file, uint8_t esc_count)
 
 // Write a single row of data values depending on how many ESCs are connected
 // Return value will have sign bit set if any writes encountered an error
-FRESULT write_data_row(FIL *log_file, uint8_t esc_count)
+FRESULT write_data_row(FIL *log_file, log_data_combined_t *data, uint8_t esc_count)
 {
     FRESULT fr;
     uint32_t bytes_to_write = 0;
     uint32_t bytes_written;
 
     #define CSV_COMMON_VALUE(type, name)    \
-        bytes_to_write += snprintf(log_row + bytes_to_write, STR_BUF_LEN - bytes_to_write, FORMAT_##type, log_data.common.name);
+        bytes_to_write += snprintf(log_row + bytes_to_write, STR_BUF_LEN - bytes_to_write, FORMAT_##type, data->common.name);
 
     #define CSV_ESC_VALUE(type, name)   \
         for (uint8_t esc = 0; esc < esc_count; esc++)   \
-            bytes_to_write += snprintf(log_row + bytes_to_write, STR_BUF_LEN - bytes_to_write, FORMAT_##type, log_data.esc[esc].name);
+            bytes_to_write += snprintf(log_row + bytes_to_write, STR_BUF_LEN - bytes_to_write, FORMAT_##type, data->esc[esc].name);
 
     COMMON_LOG_FIELDS(CSV_COMMON_VALUE)
     ESC_LOG_FIELDS(CSV_ESC_VALUE)
@@ -339,10 +340,10 @@ FRESULT create_log_file()
 
 /// @brief 
 /// @return 
-FRESULT append_data_pt(log_data_t *data)
+FRESULT append_data_pt(log_data_combined_t *data)
 {
     // Write out one row worth of data
-    FRESULT fr = write_data_row(&csv_file, esc_ctrl.esc_count);
+    FRESULT fr = write_data_row(&csv_file, data, esc_ctrl.esc_count);
 
     if (fr != FR_OK)
     {

@@ -9,6 +9,7 @@
 #include "pico/rand.h"
 #include "pico/stdlib.h"
 #include "pico/util/datetime.h"
+#include "pico/time.h"
 
 #include "hardware/i2c.h"
 #include "hardware/clocks.h"
@@ -76,6 +77,7 @@ static struct can2040 cbus;
 volatile circular_buf<can2040_msg, 50> can_rx_buf;
 circular_buf<can2040_msg, 10> can_tx_buf;
 circular_buf<comm_msg, 10> comm_request_buf;
+circular_buf<log_data_combined_t, 16> log_data_buf;
 uint8_t vesc_can_ids[VESC_CAN_ID_MAX];
 uint8_t vesc_id_count = 0;
 uint8_t display_can_id = 0;
@@ -84,7 +86,6 @@ uint8_t awaiting_response = 0;
 uint32_t real_baudrate = 0;
 uint8_t response_code = 0;
 volatile uint8_t vesc_connected = 0;
-uint8_t do_logging = 0;
 
 uint8_t get_values_response[100];
 
@@ -114,12 +115,15 @@ volatile absolute_time_t core1_last_loop = current_time_ms;
 page_controller page_ctrl;
 log_data_t *data_pt;
 mutex_t *float_mutex;
-extern volatile log_data_combined_t log_data;
+log_data_combined_t log_write_data;
+repeating_timer_t comm_timer;
 
 
 // Core 0
 int main()
 {
+    critical_section_init(&log_buffer_cs);
+
     // Check if reset was caused by watchdog or fault
     if (watchdog_caused_reboot())
         crash_info.watchdog_trip = 1;
@@ -248,6 +252,8 @@ int main()
             time_diff_day, time_diff_hour, time_diff_min                    
         );
     }
+
+
     crash_info.core0_state = C0_INIT_DONE;
 
     next_frame_time = get_absolute_time();
@@ -584,7 +590,7 @@ void calc_common_values(void)
     
     mutex_enter_blocking(float_mutex);
 
-    log_data.common.p_in_total = 0.0f;
+    log_data[log_ctrl.write_selection].common.p_in_total = 0.0f;
 
     for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
     {
@@ -594,19 +600,19 @@ void calc_common_values(void)
             escs_active++;
 
             // Sum input power of each ESC  
-            log_data.common.p_in_total += log_data.esc[esc_n].p_in; 
+            log_data[log_ctrl.write_selection].common.p_in_total += log_data[log_ctrl.write_selection].esc[esc_n].p_in; 
 
             // Calculate and sum speed in meters per second
-            pole_pairs = log_data.config[esc_n].motor_poles / 2;
-            circumference = log_data.config[esc_n].wheel_diameter * M_PI;
-            mech_rpm = static_cast<float>(log_data.esc[esc_n].rpm) / pole_pairs;
+            pole_pairs = log_data[log_ctrl.write_selection].config[esc_n].motor_poles / 2;
+            circumference = log_data[log_ctrl.write_selection].config[esc_n].wheel_diameter * M_PI;
+            mech_rpm = static_cast<float>(log_data[log_ctrl.write_selection].esc[esc_n].rpm) / pole_pairs;
             mech_rps = mech_rpm / 60.0f;
             speed_sum_m_per_s += mech_rps * circumference;
         }
         else
         {
             // Current ESC didn't respond, clear its data
-            log_data.esc[esc_n] = {0};
+            log_data[log_ctrl.write_selection].esc[esc_n] = {0};
         }
     }
 
@@ -615,57 +621,55 @@ void calc_common_values(void)
         speed_sum_m_per_s /= escs_active;
 
         if (page_ctrl.nv_settings.get_flag(USE_MPH))
-            log_data.common.speed_avg = speed_sum_m_per_s * 2.23694f;   // speed_m_per_s * (3600 seconds / 1609.34m)
+            log_data[log_ctrl.write_selection].common.speed_avg = speed_sum_m_per_s * 2.23694f;   // speed_m_per_s * (3600 seconds / 1609.34m)
         else
-            log_data.common.speed_avg = speed_sum_m_per_s * 3.6f;       // speed_m_per_s * (3600 seconds / 1000m)
+            log_data[log_ctrl.write_selection].common.speed_avg = speed_sum_m_per_s * 3.6f;       // speed_m_per_s * (3600 seconds / 1000m)
     }
     else
     {
-        log_data.common.speed_avg = 0.0f;
+        log_data[log_ctrl.write_selection].common.speed_avg = 0.0f;
     }
     mutex_exit(float_mutex);  
 
-    log_data.common.time_ms = get_absolute_time() / 1000;
+    log_data[log_ctrl.write_selection].common.time_ms = get_absolute_time() / 1000;
 }
 
 
-// Second core thread. Handles UART/CAN communication and SD card logging
+
+// UART related
+PACKET_STATE_t vesc_comm;
+uint8_t send_payload[50];
+
+// CAN related
+can2040_msg cur_msg;
+uint8_t cmd_id;
+uint8_t temp_id;
+//page_ctrl.nv_settings.data.flags |= COMM_USE_CAN;    ///// debug override
+absolute_time_t msg_send_time;
+absolute_time_t sd_last_attempt;
+absolute_time_t next_sample;  
+absolute_time_t comm_retry; 
+absolute_time_t next_ping_time; 
+FRESULT result;
+char time_str[25];
+datetime_t current_time;
+comm_msg request_msg;
+uint8_t can_ping_addr;
+uint8_t can_scan_active = 0;
+
+// Communication interrupt
+// Handles generating CAN/UART packets and processing received data
+bool comm_callback(repeating_timer_t *rt)
+{
+
+}
+
+
+// Second core thread. 
+// Initializes communication interrupt 
+// Handles SD card logging
 void core1_entry()
 {
-    /* Handle any config reads first */
-    // Build Packet for config reads
-    /* TODO: Get 
-        wheel diameter
-        motor poles
-        battery voltage
-        battery AH
-        gear ratio
-        fet temp limit start/end
-        motor temp limit start/end
-    */
-
-    // UART related
-    PACKET_STATE_t vesc_comm;
-    uint8_t send_payload[50];
-
-    // CAN related
-    can2040_msg cur_msg;
-    uint8_t cmd_id;
-    uint8_t temp_id;
-    //page_ctrl.nv_settings.data.flags |= COMM_USE_CAN;    ///// debug override
-    absolute_time_t msg_send_time;
-    absolute_time_t sd_last_attempt;
-    absolute_time_t next_sample;  
-    absolute_time_t comm_retry; 
-    absolute_time_t next_ping_time; 
-    FRESULT result;
-    char time_str[25];
-    datetime_t current_time;
-    comm_msg request_msg;
-    uint8_t can_ping_addr;
-    uint8_t can_scan_active = 0;
-
-
     page_ctrl.nv_settings.alt_core_init();     // Allows core 0 to stop this core while doing flash operations
 
     // Register exception handlers for core 1
@@ -727,6 +731,9 @@ void core1_entry()
     comm_retry = delayed_by_ms(get_absolute_time(), 10*COMM_MSG_TIMEOUT_MS);
     next_ping_time = delayed_by_ms(get_absolute_time(), 2000);  // Start ping scanning 2 seconds after boot
 
+    log_data[0] = {0};
+    log_data[1] = {0};
+
 
     //DBG_PRINT("Comm. interface init complete.\n");
     crash_info.core1_state = C1_INIT_DONE;
@@ -745,6 +752,16 @@ void core1_entry()
                     do {
                         next_sample = delayed_by_ms(next_sample, 1000 / LOG_SAMPLE_RATE);
                     } while (time_reached(next_sample)); 
+
+                    // Determine which buffer to write data to
+                    critical_section_enter_blocking(&log_buffer_cs);
+                    if (!log_ctrl.read_in_progress)
+                    {
+                        // Other core isn't currently reading, flip which buffer is used
+                        log_ctrl.write_selection ^= 1; 
+                    }
+                    critical_section_exit(&log_buffer_cs);
+
                     esc_ctrl.state = STATE_ESC_RQ;
                     esc_ctrl.esc_dc = 0;    // Clear all disconnect flags
                 }
@@ -779,8 +796,7 @@ void core1_entry()
                     // All connected ESCs polled
                     esc_ctrl.esc_selected = 0;
                     esc_ctrl.state = STATE_DO_LOGGING;  
-                    calc_common_values();
-                    do_logging = 1;                  
+                    calc_common_values();                
                 }
                 break;
 
@@ -844,6 +860,16 @@ void core1_entry()
                     );
                     esc_ctrl.state = STATE_REQUEST_CFG_INIT;
                 }
+                break;
+
+            case STATE_DO_LOGGING:
+                esc_ctrl.debug_cnt++;
+                log_data_buf.push(log_data[log_ctrl.write_selection]);
+                // If the SD card is connected and initialized, buffer the data to be written to the log file
+                // if (sd_status == SD_PRESENT || sd_status == SD_ERROR)
+                // {
+                    esc_ctrl.state = STATE_STANDBY;
+                // }
                 break;
             
             default:
@@ -1035,7 +1061,6 @@ void core1_entry()
 
 
         ///////////// Logging /////////////
-        // CAN gets disabled during SD i/o so CAN interrupts don't affect log writes
 
         // Compute speed in kph
         // crash_info.core1_state = C1_LOG_PREP_DATA;
@@ -1054,9 +1079,9 @@ void core1_entry()
                 sd_last_attempt = get_absolute_time();
                 DBG_PRINT(/*"\033[2J\033[H"*/ "FILESYSTEM INIT\n");
 
-                can2040_stop(&cbus);            
+                // can2040_stop(&cbus);            
                 result = init_filesystem();
-                can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO); 
+                // can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO); 
 
                 DBG_PRINT("init_filesystem(): %s\n", FRESULT_str(result));
 
@@ -1071,14 +1096,15 @@ void core1_entry()
                 // Only create log after ESC discovery is done
                 if (esc_ctrl.state == STATE_DO_LOGGING)
                 {
-                    can2040_stop(&cbus); 
+                    // can2040_stop(&cbus); 
                     result = create_log_file();    
-                    can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);           
+                    // can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);           
                     
                     DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
                     if (result == FR_OK)
                     {
                         sd_status = SD_PRESENT;
+                        esc_ctrl.state = STATE_STANDBY;
                         sleep_ms(1);            
                     }     
                 }        
@@ -1092,14 +1118,15 @@ void core1_entry()
                     sd_status = SD_NOT_PRESENT;
                 }
 
-                if (esc_ctrl.state == STATE_DO_LOGGING)
+                if (!log_data_buf.is_empty())
                 {
                     crash_info.core1_state = C1_LOG_SAVE_DATA;
-                    can2040_stop(&cbus);
+                    log_write_data = log_data_buf.pop();
+                    // can2040_stop(&cbus);
                     pt_log_write.start();               
-                    result = append_data_pt(data_pt);    
+                    result = append_data_pt(&log_write_data);    
                     pt_log_write.stop(); 
-                    can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
+                    // can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
 
                     if (result != FR_OK)
                         DBG_PRINT("append_data_pt(): %s\n", FRESULT_str(result));     
@@ -1107,9 +1134,6 @@ void core1_entry()
                 break;
         }
 
-        // Whether or not logging was possible, return to standby so next data requests can begin
-        if (esc_ctrl.state == STATE_DO_LOGGING)
-            esc_ctrl.state = STATE_STANDBY;
 
         //crash_info.core1_state = C1_LOG_SD_CHECK;
         // Check if SD card was removed
@@ -1162,12 +1186,12 @@ void process_data(uint8_t *data, size_t len)
     uint8_t packet_id = data[idx++];
     static float prev_kph = 0;
     static absolute_time_t prev_time_sample = get_absolute_time();
-    volatile esc_log_data_t *esc_data;
+    esc_log_data_t *esc_data;
 
     if (esc_ctrl.esc_selected >= 0 && esc_ctrl.esc_selected < MAX_ESCS)
-        esc_data = &log_data.esc[esc_ctrl.esc_selected];
+        esc_data = &log_data[log_ctrl.write_selection].esc[esc_ctrl.esc_selected];
     else
-        esc_data = &log_data.esc[0];
+        esc_data = &log_data[log_ctrl.write_selection].esc[0];
 
     switch (packet_id)
     {
@@ -1255,18 +1279,20 @@ void process_data(uint8_t *data, size_t len)
             // watt_max = buffer_get_float32_auto(data, &idx);
 
             idx = 40+1;  
-            log_data.config[esc_ctrl.esc_selected].motor_poles = data[idx++];
-            log_data.config[esc_ctrl.esc_selected].gear_ratio = buffer_get_float32_auto(data, &idx);
-            log_data.config[esc_ctrl.esc_selected].wheel_diameter = buffer_get_float32_auto(data, &idx);
+            log_data[0].config[esc_ctrl.esc_selected].motor_poles = data[idx++];
+            log_data[0].config[esc_ctrl.esc_selected].gear_ratio = buffer_get_float32_auto(data, &idx);
+            log_data[0].config[esc_ctrl.esc_selected].wheel_diameter = buffer_get_float32_auto(data, &idx);
             DBG_PRINT("Received motor config of ESC %d:\n", esc_ctrl.esc_selected);
             DBG_PRINT(
                 "%d poles, %.2f gear ratio, \n%.2fmm wheel diameter\n",
-                log_data.config[esc_ctrl.esc_selected].motor_poles, 
-                log_data.config[esc_ctrl.esc_selected].gear_ratio,  
-                log_data.config[esc_ctrl.esc_selected].wheel_diameter*1000 
+                log_data[0].config[esc_ctrl.esc_selected].motor_poles, 
+                log_data[0].config[esc_ctrl.esc_selected].gear_ratio,  
+                log_data[0].config[esc_ctrl.esc_selected].wheel_diameter*1000 
             );
             //DBG_PRINT("watt_min: %.0f, watt_max: %.0f\n", watt_min, watt_max);
-            mutex_exit(float_mutex);            
+            mutex_exit(float_mutex);     
+            // Also copy config to the other buffer
+            log_data[1].config[esc_ctrl.esc_selected] = log_data[0].config[esc_ctrl.esc_selected];       
             break;
 
         case COMM_GET_VALUES_SETUP_SELECTIVE:

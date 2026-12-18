@@ -7,6 +7,7 @@
 #include "pico/bootrom.h"
 #include "pico/sync.h"
 #include "pico/stdlib.h"
+#include "pico/critical_section.h"
 #include "hardware/rtc.h"
 #include "hardware/watchdog.h"
 #include "hardware/structs/watchdog.h"
@@ -72,7 +73,8 @@ volatile perf_tracker pt_page_draw;
 volatile perf_tracker pt_log_write;
 
 extern volatile absolute_time_t core1_last_loop;
-extern volatile log_data_combined_t log_data;
+log_data_combined_t local_data;
+critical_section_t log_buffer_cs;
 
 // Scale value and add SI prefixes to keep length of number printout short
 void format_with_si(float value, char *out_buf, size_t buf_len, const char *unit)
@@ -413,12 +415,26 @@ void page_controller::update(void)
     }
 
     crash_info.core0_state = C0_PAGE_UPDATE_CALC;
+
+    // Copy log data from whichever buffer is not in use
+    uint8_t read_idx;
+    critical_section_enter_blocking(&log_buffer_cs);
+    log_ctrl.read_in_progress = 1;
+    read_idx = log_ctrl.write_selection ^ 1;
+    critical_section_exit(&log_buffer_cs);
+
+    local_data = log_data[read_idx];
+
+    critical_section_enter_blocking(&log_buffer_cs);
+    log_ctrl.read_in_progress = 0;  
+    critical_section_exit(&log_buffer_cs);
+
     // Common calculations
     mutex_enter_blocking(&float_mutex);
 
     v_in_smoothed.update(esc_data.v_in);
 
-    speed_smoothed.update(log_data.common.speed_avg);
+    speed_smoothed.update(local_data.common.speed_avg);
     motor_amps_avg.update(fabs(esc_data.current_motor)); 
     batt_amps_avg.update(fabs(esc_data.current_in));
 
@@ -430,27 +446,27 @@ void page_controller::update(void)
     int64_t time_between_odometer_check_ms = absolute_time_diff_us(last_odometer_count, current_time)/1000;
 
     static float prev_speed_for_odometer = 0;
-    float average_speed = (abs(log_data.common.speed_avg) + prev_speed_for_odometer)/2;
+    float average_speed = (abs(local_data.common.speed_avg) + prev_speed_for_odometer)/2;
     float time_hours = time_between_odometer_check_ms / (3600.0 * 1000.0);   
     float distance_travelled = average_speed * time_hours;
-    log_data.common.odometer += distance_travelled;
+    local_data.common.odometer += distance_travelled;
     nv_settings.data.trip_a += distance_travelled;
     nv_settings.data.trip_b += distance_travelled;
     session_distance += distance_travelled;
-    prev_speed_for_odometer = log_data.common.speed_avg;
+    prev_speed_for_odometer = local_data.common.speed_avg;
     last_odometer_count = current_time;
-    wh_used += time_hours * log_data.common.p_in_total;
+    wh_used += time_hours * local_data.common.p_in_total;
 
     // Decide when odometer and trip counts need to be saved
     static absolute_time_t last_odometer_store_time = get_absolute_time();
-    static float last_odometer_store_value = log_data.common.odometer;
+    static float last_odometer_store_value = local_data.common.odometer;
 
     if ((absolute_time_diff_us(last_odometer_store_time, current_time)/1e6) >= ODOMETER_WRITE_INTERVAL_S \
-    && (log_data.common.odometer - last_odometer_store_value) >= (ODOMETER_WRITE_DISTANCE_M / 1000.0f))
+    && (local_data.common.odometer - last_odometer_store_value) >= (ODOMETER_WRITE_DISTANCE_M / 1000.0f))
     {
         crash_info.core0_state = C0_PAGE_UPDATE_FLASH;
-        nv_settings.data.odometer = log_data.common.odometer;
-        last_odometer_store_value = log_data.common.odometer;
+        nv_settings.data.odometer = local_data.common.odometer;
+        last_odometer_store_value = local_data.common.odometer;
         mutex_exit(&float_mutex);   // Release float lock in case other core is waiting for it
         last_odometer_store_time = current_time;
 
@@ -458,7 +474,7 @@ void page_controller::update(void)
         crash_info.core0_state = C0_PAGE_FLASH_STORE;
         nv_settings.store_data();
 
-        DBG_PRINT("Stored odometer value: %.1f km at page %d, block %d\n", log_data.common.odometer, nv_settings.page_id, nv_settings.block_id);
+        DBG_PRINT("Stored odometer value: %.1f km at page %d, block %d\n", local_data.common.odometer, nv_settings.page_id, nv_settings.block_id);
         mutex_enter_blocking(&float_mutex);
     }
 
@@ -650,6 +666,9 @@ void page_controller::draw_overlay_status(void)
 
     // SD card working?
     draw_SD_icon(170, 0);
+
+    ////// DEBUG 
+    draw_string(200, 9, "S:%d D:%d", esc_ctrl.state, esc_ctrl.debug_cnt);
 
 
     // Wifi status?

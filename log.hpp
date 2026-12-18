@@ -134,13 +134,20 @@ typedef struct
 
 #undef DECLARE_FIELD
 
-extern volatile log_data_combined_t log_data;
+typedef struct
+{
+    uint8_t write_selection;
+    uint8_t read_in_progress;
+} double_buf_ctrl_t;
+
+extern log_data_combined_t log_data[2];
+extern double_buf_ctrl_t log_ctrl;
 extern uint8_t sd_status;
 
 FRESULT init_filesystem();
 FRESULT create_log_file();
-FRESULT append_data_pt(log_data_t *data);
+FRESULT append_data_pt(log_data_combined_t *data);
 void print_and_log(const char *format, ...);
 int32_t generate_csv_head(FIL *log_file, uint8_t esc_count);
-FRESULT write_data_row(FIL *log_file, uint8_t esc_count);
+FRESULT write_data_row(FIL *log_file, log_data_combined_t *data, uint8_t esc_count);
 #endif                

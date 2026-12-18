@@ -36,6 +36,7 @@ class perf_tracker;
 extern volatile perf_tracker pt_page_update;
 extern volatile perf_tracker pt_page_draw;
 extern volatile perf_tracker pt_log_write;
+extern critical_section_t log_buffer_cs;
 
 
 // Miscellaneous config data and calculated values that don't get logged
@@ -74,6 +75,7 @@ typedef struct
     esc_poll_state_t state;
     uint8_t esc_selected;
     uint8_t esc_count;
+    uint32_t debug_cnt;
 } esc_ctrl_t;
 
 extern esc_ctrl_t esc_ctrl;
