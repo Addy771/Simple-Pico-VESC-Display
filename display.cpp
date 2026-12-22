@@ -77,7 +77,6 @@ static struct can2040 cbus;
 volatile circular_buf<can2040_msg, 50> can_rx_buf;
 circular_buf<can2040_msg, 10> can_tx_buf;
 circular_buf<comm_msg, 10> comm_request_buf;
-circular_buf<log_data_combined_t, 16> log_data_buf;
 uint8_t vesc_can_ids[VESC_CAN_ID_MAX];
 uint8_t vesc_id_count = 0;
 uint8_t display_can_id = 0;
@@ -115,7 +114,6 @@ volatile absolute_time_t core1_last_loop = current_time_ms;
 page_controller page_ctrl;
 log_data_t *data_pt;
 mutex_t *float_mutex;
-log_data_combined_t log_write_data;
 repeating_timer_t comm_timer;
 
 
@@ -588,7 +586,6 @@ void calc_common_values(void)
     float mech_rps;
     float speed_m_per_s;
     
-    mutex_enter_blocking(float_mutex);
 
     log_data[log_ctrl.write_selection].common.p_in_total = 0.0f;
 
@@ -629,7 +626,6 @@ void calc_common_values(void)
     {
         log_data[log_ctrl.write_selection].common.speed_avg = 0.0f;
     }
-    mutex_exit(float_mutex);  
 
     log_data[log_ctrl.write_selection].common.time_ms = get_absolute_time() / 1000;
 }
@@ -646,22 +642,343 @@ uint8_t cmd_id;
 uint8_t temp_id;
 //page_ctrl.nv_settings.data.flags |= COMM_USE_CAN;    ///// debug override
 absolute_time_t msg_send_time;
-absolute_time_t sd_last_attempt;
 absolute_time_t next_sample;  
 absolute_time_t comm_retry; 
 absolute_time_t next_ping_time; 
-FRESULT result;
 char time_str[25];
 datetime_t current_time;
 comm_msg request_msg;
 uint8_t can_ping_addr;
 uint8_t can_scan_active = 0;
 
+
+
 // Communication interrupt
 // Handles generating CAN/UART packets and processing received data
+#define COMM_PERIOD_US  5000    // How often the alarm will fire this interrupt
 bool comm_callback(repeating_timer_t *rt)
 {
 
+    switch (esc_ctrl.state)
+    {
+        case STATE_STANDBY:
+            // If it's time to get the next set of sample data, move the state machine out of standby
+            if (time_reached(next_sample) && esc_ctrl.esc_selected == 0)
+            {
+                // Advance deadline until it is in the future
+                do {
+                    next_sample = delayed_by_ms(next_sample, 1000 / LOG_SAMPLE_RATE);
+                } while (time_reached(next_sample)); 
+
+                // Determine which buffer to write data to
+                critical_section_enter_blocking(&log_buffer_cs);
+                if (!log_ctrl.read_in_progress)
+                {
+                    // Other core isn't currently reading, flip which buffer is used
+                    log_ctrl.write_selection ^= 1; 
+                }
+                critical_section_exit(&log_buffer_cs);
+
+                esc_ctrl.state = STATE_ESC_RQ;
+                esc_ctrl.esc_dc = 0;    // Clear all disconnect flags
+            }
+            break;
+            
+        case STATE_ESC_RQ:
+            esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS);
+            generate_requests(vesc_can_ids[esc_ctrl.esc_selected]);
+            esc_ctrl.state = STATE_ESC_WAIT;
+            break;
+
+        case STATE_ESC_WAIT:
+            // If responses are received, process_data() will advance the state machine
+            // If responses weren't received before the timeout, indicate which ESC didn't respond and proceed
+            // if (time_reached(esc_ctrl.timeout))
+            // {
+            //     esc_ctrl.esc_dc |= (1 << esc_ctrl.esc_selected);
+            //     esc_ctrl.state = STATE_ESC_DONE;
+            //     DBG_PRINT("ESC %d timed out.\n", esc_ctrl.esc_selected);
+            // }
+            break;
+
+        case STATE_ESC_DONE:
+            if (esc_ctrl.esc_selected != (esc_ctrl.esc_count - 1))
+            {
+                // Set up for the next ESC to be polled
+                esc_ctrl.esc_selected++;
+                esc_ctrl.state = STATE_ESC_RQ;
+            }
+            else
+            {
+                // All connected ESCs polled
+                esc_ctrl.esc_selected = 0;
+                esc_ctrl.state = STATE_DO_LOGGING;  
+                calc_common_values();                
+            }
+            break;
+
+        case STATE_REQUEST_CFG_INIT:
+            if (time_reached(comm_retry))
+            {
+                esc_ctrl.esc_dc = 0;
+                esc_ctrl.esc_selected = 0;
+
+                // Flag each ESC to get config from
+                for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
+                {
+                    esc_ctrl.esc_dc |= (1 << esc_n);    // Track each ESC response with a flag bit                        
+                }
+
+                esc_ctrl.state = STATE_REQUEST_CFG_SEND;
+                comm_retry = delayed_by_ms(get_absolute_time(), 10*COMM_MSG_TIMEOUT_MS);    // Retry later if config requests went unanswered
+            }
+            break;
+
+        case STATE_REQUEST_CFG_SEND:
+
+            // Add config request to the queue
+            memset(request_msg.msg, 0, 6);     
+            request_msg.msg[0] = COMM_GET_MCCONF_TEMP;
+            request_msg.length = 1;
+            request_msg.id = vesc_can_ids[esc_ctrl.esc_selected]; 
+            comm_request_buf.push(request_msg);      
+            
+            esc_ctrl.state = STATE_REQUEST_CFG_WAIT;
+            esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS*3);
+            break;
+
+        case STATE_REQUEST_CFG_WAIT:
+            // If DC flag was cleared, config was received
+            if ((esc_ctrl.esc_dc & (1 << esc_ctrl.esc_selected)) == 0)
+            {
+                if (esc_ctrl.esc_selected == (esc_ctrl.esc_count - 1))
+                {
+                    // Config received from all ESCs, setup complete
+                    esc_ctrl.state = STATE_STANDBY;
+                    esc_ctrl.esc_selected = 0;
+                    log_data[0].config_received = 1;
+                    log_data[1].config_received = 1;
+                }
+                else
+                {
+                    // Request config from the next ESC
+                    esc_ctrl.state = STATE_REQUEST_CFG_SEND;
+                    esc_ctrl.esc_selected++;
+                }
+            }
+            else if (time_reached(esc_ctrl.timeout))
+            {
+                // ESC did not respond in time, restart request process
+                DBG_PRINT("ESC %d didn't provide configuration in time\n", esc_ctrl.esc_selected);
+                DBG_PRINT("ESC flags: 0b%d%d%d%d%d\n",
+                    (esc_ctrl.esc_dc & 0x10),
+                    (esc_ctrl.esc_dc & 0x08),
+                    (esc_ctrl.esc_dc & 0x04),
+                    (esc_ctrl.esc_dc & 0x02),
+                    (esc_ctrl.esc_dc & 0x01)
+                );
+                esc_ctrl.state = STATE_REQUEST_CFG_INIT;
+            }
+            break;
+
+        case STATE_DO_LOGGING:
+            esc_ctrl.debug_cnt++;
+            log_data_buf.push(log_data[log_ctrl.write_selection]);
+            // If the SD card is connected and initialized, buffer the data to be written to the log file
+            // if (sd_status == SD_PRESENT || sd_status == SD_ERROR)
+            // {
+                esc_ctrl.state = STATE_STANDBY;
+            // }
+            break;
+        
+        default:
+            break;    
+    }
+
+
+    crash_info.core1_state = C1_COMM_RECEIVE;
+    // Handle CAN messages if CAN mode is enabled
+    if (page_ctrl.nv_settings.get_flag(COMM_USE_CAN))
+    {
+        if (!can_rx_buf.is_empty())
+        {
+            crash_info.core1_state = C1_PROCESS_CAN_MSG;
+            cur_msg = can_rx_buf.pop();
+
+            // MS bytes should be 0x8000 for VESC messages
+            if ((cur_msg.id & 0xFFFF0000) == 0x80000000)
+            {
+                //vesc_id = cur_msg.id & 0xFF;        // low byte of ID is VESC unit ID
+                cmd_id = (cur_msg.id & 0xFF00) >> 8;  // second byte of ID is command type
+
+                //DBG_PRINT("CAN MSG! ID=%08X\n", cur_msg.id);
+                //DBG_PRINT("CAN_ID=%08X VESC ID=0x%02X CMD=%d DAT=%dB\n", cur_msg.id, vesc_id, cmd_id, cur_msg.dlc);
+
+                // If VESC ID is not known, use the ID from the first VESC message we see
+                // if (vesc_id_count == 0)
+                // {
+                //     vesc_can_ids[0] = vesc_id;
+                //     vesc_id_count++;
+                // }
+
+                //DBG_PRINT("VESC=0x%02X CMD=%d DATA(%d)=%08X%08X\n", vesc_id, cmd_id, cur_msg.dlc, cur_msg.data32[1], cur_msg.data32[0]);
+
+                receive_packet_can(&cur_msg, cmd_id);
+            }
+            else
+            {
+                // non VESC message
+                DBG_PRINT("Rx CAN msg: ID 0x%08X, %d data bytes\n", cur_msg.id, cur_msg.dlc);
+            }
+        }
+
+        // If it's time to poll ESC and an ESC ID is known, send out requests for data
+
+
+        // Decide on an ID for the display if one isn't known already  
+        while (!display_can_id)
+        {
+            temp_id = (uint8_t) get_rand_32();
+
+            for (uint8_t idn = 0; idn < VESC_CAN_ID_MAX; idn++)
+            {
+                // If the ID matches an existing one
+                if (temp_id == vesc_can_ids[idn])
+                {
+                    temp_id = 0;
+                }
+            }
+
+            // If the temp ID didn't get cleared, we can use it
+            if (temp_id && temp_id != 0xFF)
+            {
+                display_can_id = temp_id;
+                DBG_PRINT("Display CAN ID selected: 0x%02X\n", display_can_id);
+            }
+        }
+
+        
+        // initiate scan to ping all addresses if it wasn't done yet
+        if (esc_ctrl.state == STATE_SCAN_CAN && !can_scan_active && next_ping_time < get_absolute_time())
+        {
+            can_scan_active = 1;
+            can_ping_addr = 1;  // Skip address 0
+            DBG_PRINT("Initiating CAN bus probe.\n");
+        }
+        
+        if (can_scan_active && next_ping_time < get_absolute_time())
+        {
+            if (!can_tx_buf.is_full())
+            {
+                cur_msg.id = (CAN_PACKET_PING << 8) | can_ping_addr++ | CAN2040_ID_EFF;
+                cur_msg.dlc = 0;    // no data for ping
+                can_tx_buf.push(cur_msg);       
+                next_ping_time = delayed_by_ms(get_absolute_time(), 10);
+                awaiting_response = 0;  // Don't wait, most pings won't get a response
+            }
+
+            // Reached end of address range
+            if (can_ping_addr == 255)
+            {
+                can_scan_active = 0;
+                
+                // Sort VESC IDs in ascending order, with non-IDs (zero) at the end
+                for (uint8_t i = 1; i < VESC_CAN_ID_MAX; i++)
+                {
+                    uint8_t key = vesc_can_ids[i];
+                    int8_t j = i - 1;
+
+                    while (j >= 0 &&
+                        (vesc_can_ids[j] == 0 ||
+                        (key != 0 && vesc_can_ids[j] > key)))
+                    {
+                        vesc_can_ids[j + 1] = vesc_can_ids[j];
+                        j--;
+                    }
+
+                    vesc_can_ids[j + 1] = key;
+                }
+
+                // If there's at least one valid ID, the scan was successful
+                if (vesc_id_count > 0)
+                {
+                    esc_ctrl.esc_count = vesc_id_count;
+                    esc_ctrl.state = STATE_REQUEST_CFG_INIT; // move on to requesting configs
+                    DBG_PRINT("CAN bus scan found %d ESCs.\n", esc_ctrl.esc_count);
+                }
+                next_ping_time = delayed_by_ms(get_absolute_time(), 5*1000);    // Don't scan again for 5 seconds
+            }
+        }
+
+
+        
+        // Process comm requests into CAN request messages
+        while (!comm_request_buf.is_empty())
+        {
+            request_msg = comm_request_buf.pop();
+
+            // Abort if VESC CAN ID is not known yet
+            if (vesc_can_ids[0] == 0)
+                break;
+            cur_msg.id = (CAN_PACKET_PROCESS_SHORT_BUFFER << 8) | request_msg.id | CAN2040_ID_EFF;
+            cur_msg.data[0] = display_can_id;
+            cur_msg.data[1] = 0;         
+            memcpy(&cur_msg.data[2], request_msg.msg, request_msg.length);
+            cur_msg.dlc = 2 + request_msg.length;
+            can_tx_buf.push(cur_msg);
+        }
+
+        crash_info.core1_state = C1_TX_CAN_MSG;
+        // Transmit messages in the queue when possible
+        if (!awaiting_response && !can_tx_buf.is_empty() && can2040_check_transmit(&cbus))
+        {
+            crash_info.core1_state = C1_TX_CAN_START;
+            cur_msg = can_tx_buf.pop();
+
+            can2040_transmit(&cbus, &cur_msg);
+            msg_send_time = get_absolute_time();    // Record time sent                 
+            awaiting_response = 1;
+            crash_info.core1_state = C1_TX_CAN_SENT;
+        }
+
+        // If we're waiting for a reply and it has taken too long
+        if (awaiting_response && (msg_send_time + 1000 * COMM_MSG_TIMEOUT_MS) < get_absolute_time())
+        {
+            vesc_connected = 0;
+            awaiting_response = 0;
+        }
+    }
+    else
+    {
+        // UART mode; CAN is not being used, keep msg buffer clear
+        can_rx_buf.pop();
+
+        // Send out comm request messages and process the responses
+        while (!comm_request_buf.is_empty())
+        {
+            crash_info.core1_state = C1_TX_UART_MSG;
+            request_msg = comm_request_buf.pop();
+
+            packet_init(uart0_write, process_data, &vesc_comm);
+            memset(send_payload, 0, sizeof(send_payload));
+            memcpy(send_payload, request_msg.msg, request_msg.length);
+
+            packet_send_packet(send_payload, request_msg.length, &vesc_comm);
+
+            // Reset packet that was sent so it can be reused
+            packet_reset(&vesc_comm);    
+
+            crash_info.core1_state = C1_PROCESS_UART_MSG;
+            // Wait for the response packet and process it
+            if (receive_packet_uart(&vesc_comm) == 0)
+            {
+                // No response, consider vesc connection lost
+                vesc_connected = 0;
+            } 
+        }
+    }
+
+    return true;    // Keep repeating
 }
 
 
@@ -686,7 +1003,6 @@ void core1_entry()
         DBG_PRINT("RTC time: %s\n", time_str);
     }
 
-
     memset(vesc_can_ids, 0, VESC_CAN_ID_MAX); // Clear array of VESC CAN IDs
 
     // Initialize UART0 
@@ -697,7 +1013,6 @@ void core1_entry()
     can2040_callback_config(&cbus, can2040_cb);
 
     irq_set_exclusive_handler(CAN_PIO_IRQn, PIOx_IRQHandler);
-    irq_set_priority(CAN_PIO_IRQn, 1);
     irq_set_enabled(CAN_PIO_IRQn, true);
     can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
 
@@ -727,455 +1042,34 @@ void core1_entry()
     esc_ctrl.esc_selected = 0;   
 
     next_sample = get_absolute_time();    
-    sd_last_attempt = get_absolute_time();
+
     comm_retry = delayed_by_ms(get_absolute_time(), 10*COMM_MSG_TIMEOUT_MS);
     next_ping_time = delayed_by_ms(get_absolute_time(), 2000);  // Start ping scanning 2 seconds after boot
 
     log_data[0] = {0};
     log_data[1] = {0};
 
+    // Configure hardware alarm to run comm interrupt regularly
+    alarm_pool_t *comm_pool = alarm_pool_create(/*hardware_alarm_num*/ 2, /*max_timers*/ 4);
+
+    alarm_pool_add_repeating_timer_us
+    (
+        comm_pool,
+        -(COMM_PERIOD_US),
+        comm_callback,
+        nullptr,
+        &comm_timer
+    );
+
+    // IRQ priority set in b7..b6, lower numbers are higher priority
+    // Low 0xC0 0x80 0x40 0x00 High
+    irq_set_priority(TIMER_IRQ_2, 0xC0);    // Comm interrupt, low priority
+    irq_set_priority(CAN_PIO_IRQn, 1);      // CAN2040 interrupt, high priority
 
     //DBG_PRINT("Comm. interface init complete.\n");
     crash_info.core1_state = C1_INIT_DONE;
-    while (true)
-    {
-        core1_last_loop = get_absolute_time();      
-        crash_info.core1_state = C1_LOOP_TOP;
-
-        switch (esc_ctrl.state)
-        {
-            case STATE_STANDBY:
-                // If it's time to get the next set of sample data, move the state machine out of standby
-                if (time_reached(next_sample) && esc_ctrl.esc_selected == 0)
-                {
-                    // Advance deadline until it is in the future
-                    do {
-                        next_sample = delayed_by_ms(next_sample, 1000 / LOG_SAMPLE_RATE);
-                    } while (time_reached(next_sample)); 
-
-                    // Determine which buffer to write data to
-                    critical_section_enter_blocking(&log_buffer_cs);
-                    if (!log_ctrl.read_in_progress)
-                    {
-                        // Other core isn't currently reading, flip which buffer is used
-                        log_ctrl.write_selection ^= 1; 
-                    }
-                    critical_section_exit(&log_buffer_cs);
-
-                    esc_ctrl.state = STATE_ESC_RQ;
-                    esc_ctrl.esc_dc = 0;    // Clear all disconnect flags
-                }
-                break;
-                
-            case STATE_ESC_RQ:
-                esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS);
-                generate_requests(vesc_can_ids[esc_ctrl.esc_selected]);
-                esc_ctrl.state = STATE_ESC_WAIT;
-                break;
-
-            case STATE_ESC_WAIT:
-                // If responses are received, process_data() will advance the state machine
-                // If responses weren't received before the timeout, indicate which ESC didn't respond and proceed
-                // if (time_reached(esc_ctrl.timeout))
-                // {
-                //     esc_ctrl.esc_dc |= (1 << esc_ctrl.esc_selected);
-                //     esc_ctrl.state = STATE_ESC_DONE;
-                //     DBG_PRINT("ESC %d timed out.\n", esc_ctrl.esc_selected);
-                // }
-                break;
-
-            case STATE_ESC_DONE:
-                if (esc_ctrl.esc_selected != (esc_ctrl.esc_count - 1))
-                {
-                    // Set up for the next ESC to be polled
-                    esc_ctrl.esc_selected++;
-                    esc_ctrl.state = STATE_ESC_RQ;
-                }
-                else
-                {
-                    // All connected ESCs polled
-                    esc_ctrl.esc_selected = 0;
-                    esc_ctrl.state = STATE_DO_LOGGING;  
-                    calc_common_values();                
-                }
-                break;
-
-            case STATE_REQUEST_CFG_INIT:
-                if (time_reached(comm_retry))
-                {
-                    esc_ctrl.esc_dc = 0;
-                    esc_ctrl.esc_selected = 0;
-
-                    // Flag each ESC to get config from
-                    for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
-                    {
-                        esc_ctrl.esc_dc |= (1 << esc_n);    // Track each ESC response with a flag bit                        
-                    }
-
-                    esc_ctrl.state = STATE_REQUEST_CFG_SEND;
-                    comm_retry = delayed_by_ms(get_absolute_time(), 10*COMM_MSG_TIMEOUT_MS);    // Retry later if config requests went unanswered
-                }
-                break;
-
-            case STATE_REQUEST_CFG_SEND:
-
-                // Add config request to the queue
-                memset(request_msg.msg, 0, 6);     
-                request_msg.msg[0] = COMM_GET_MCCONF_TEMP;
-                request_msg.length = 1;
-                request_msg.id = vesc_can_ids[esc_ctrl.esc_selected]; 
-                comm_request_buf.push(request_msg);      
-                
-                esc_ctrl.state = STATE_REQUEST_CFG_WAIT;
-                esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS*3);
-                break;
-
-            case STATE_REQUEST_CFG_WAIT:
-                // If DC flag was cleared, config was received
-                if ((esc_ctrl.esc_dc & (1 << esc_ctrl.esc_selected)) == 0)
-                {
-                    if (esc_ctrl.esc_selected == (esc_ctrl.esc_count - 1))
-                    {
-                        // Config received from all ESCs, setup complete
-                        esc_ctrl.state = STATE_STANDBY;
-                        esc_ctrl.esc_selected = 0;
-                    }
-                    else
-                    {
-                        // Request config from the next ESC
-                        esc_ctrl.state = STATE_REQUEST_CFG_SEND;
-                        esc_ctrl.esc_selected++;
-                    }
-                }
-                else if (time_reached(esc_ctrl.timeout))
-                {
-                    // ESC did not respond in time, restart request process
-                    DBG_PRINT("ESC %d didn't provide configuration in time\n", esc_ctrl.esc_selected);
-                    DBG_PRINT("ESC flags: 0b%d%d%d%d%d\n",
-                        (esc_ctrl.esc_dc & 0x10),
-                        (esc_ctrl.esc_dc & 0x08),
-                        (esc_ctrl.esc_dc & 0x04),
-                        (esc_ctrl.esc_dc & 0x02),
-                        (esc_ctrl.esc_dc & 0x01)
-                    );
-                    esc_ctrl.state = STATE_REQUEST_CFG_INIT;
-                }
-                break;
-
-            case STATE_DO_LOGGING:
-                esc_ctrl.debug_cnt++;
-                log_data_buf.push(log_data[log_ctrl.write_selection]);
-                // If the SD card is connected and initialized, buffer the data to be written to the log file
-                // if (sd_status == SD_PRESENT || sd_status == SD_ERROR)
-                // {
-                    esc_ctrl.state = STATE_STANDBY;
-                // }
-                break;
-            
-            default:
-                break;    
-        }
-
-
-        crash_info.core1_state = C1_COMM_RECEIVE;
-        // Handle CAN messages if CAN mode is enabled
-        if (page_ctrl.nv_settings.get_flag(COMM_USE_CAN))
-        {
-            if (!can_rx_buf.is_empty())
-            {
-                crash_info.core1_state = C1_PROCESS_CAN_MSG;
-                cur_msg = can_rx_buf.pop();
-
-                // MS bytes should be 0x8000 for VESC messages
-                if ((cur_msg.id & 0xFFFF0000) == 0x80000000)
-                {
-                    //vesc_id = cur_msg.id & 0xFF;        // low byte of ID is VESC unit ID
-                    cmd_id = (cur_msg.id & 0xFF00) >> 8;  // second byte of ID is command type
-
-                    //DBG_PRINT("CAN MSG! ID=%08X\n", cur_msg.id);
-                    //DBG_PRINT("CAN_ID=%08X VESC ID=0x%02X CMD=%d DAT=%dB\n", cur_msg.id, vesc_id, cmd_id, cur_msg.dlc);
-
-                    // If VESC ID is not known, use the ID from the first VESC message we see
-                    // if (vesc_id_count == 0)
-                    // {
-                    //     vesc_can_ids[0] = vesc_id;
-                    //     vesc_id_count++;
-                    // }
-
-                    //DBG_PRINT("VESC=0x%02X CMD=%d DATA(%d)=%08X%08X\n", vesc_id, cmd_id, cur_msg.dlc, cur_msg.data32[1], cur_msg.data32[0]);
-
-                    receive_packet_can(&cur_msg, cmd_id);
-                }
-                else
-                {
-                    // non VESC message
-                    DBG_PRINT("Rx CAN msg: ID 0x%08X, %d data bytes\n", cur_msg.id, cur_msg.dlc);
-                }
-            }
-
-            // If it's time to poll ESC and an ESC ID is known, send out requests for data
-
-
-            // Decide on an ID for the display if one isn't known already  
-            while (!display_can_id)
-            {
-                temp_id = (uint8_t) get_rand_32();
-
-                for (uint8_t idn = 0; idn < VESC_CAN_ID_MAX; idn++)
-                {
-                    // If the ID matches an existing one
-                    if (temp_id == vesc_can_ids[idn])
-                    {
-                        temp_id = 0;
-                    }
-                }
-
-                // If the temp ID didn't get cleared, we can use it
-                if (temp_id && temp_id != 0xFF)
-                {
-                    display_can_id = temp_id;
-                    DBG_PRINT("Display CAN ID selected: 0x%02X\n", display_can_id);
-                }
-            }
- 
-            
-            // initiate scan to ping all addresses if it wasn't done yet
-            if (esc_ctrl.state == STATE_SCAN_CAN && !can_scan_active && next_ping_time < get_absolute_time())
-            {
-                can_scan_active = 1;
-                can_ping_addr = 1;  // Skip address 0
-                DBG_PRINT("Initiating CAN bus probe.\n");
-            }
-            
-            if (can_scan_active && next_ping_time < get_absolute_time())
-            {
-                if (!can_tx_buf.is_full())
-                {
-                    cur_msg.id = (CAN_PACKET_PING << 8) | can_ping_addr++ | CAN2040_ID_EFF;
-                    cur_msg.dlc = 0;    // no data for ping
-                    can_tx_buf.push(cur_msg);       
-                    next_ping_time = delayed_by_ms(get_absolute_time(), 10);
-                    awaiting_response = 0;  // Don't wait, most pings won't get a response
-                }
-
-                // Reached end of address range
-                if (can_ping_addr == 255)
-                {
-                    can_scan_active = 0;
-                    
-                    // Sort VESC IDs in ascending order, with non-IDs (zero) at the end
-                    for (uint8_t i = 1; i < VESC_CAN_ID_MAX; i++)
-                    {
-                        uint8_t key = vesc_can_ids[i];
-                        int8_t j = i - 1;
-
-                        while (j >= 0 &&
-                            (vesc_can_ids[j] == 0 ||
-                            (key != 0 && vesc_can_ids[j] > key)))
-                        {
-                            vesc_can_ids[j + 1] = vesc_can_ids[j];
-                            j--;
-                        }
-
-                        vesc_can_ids[j + 1] = key;
-                    }
-
-                    // If there's at least one valid ID, the scan was successful
-                    if (vesc_id_count > 0)
-                    {
-                        esc_ctrl.esc_count = vesc_id_count;
-                        esc_ctrl.state = STATE_REQUEST_CFG_INIT; // move on to requesting configs
-                        DBG_PRINT("CAN bus scan found %d ESCs.\n", esc_ctrl.esc_count);
-                    }
-                    next_ping_time = delayed_by_ms(get_absolute_time(), 5*1000);    // Don't scan again for 5 seconds
-                }
-            }
-
-
-            
-            // Process comm requests into CAN request messages
-            while (!comm_request_buf.is_empty())
-            {
-                request_msg = comm_request_buf.pop();
-
-                // Abort if VESC CAN ID is not known yet
-                if (vesc_can_ids[0] == 0)
-                    break;
-                cur_msg.id = (CAN_PACKET_PROCESS_SHORT_BUFFER << 8) | request_msg.id | CAN2040_ID_EFF;
-                cur_msg.data[0] = display_can_id;
-                cur_msg.data[1] = 0;         
-                memcpy(&cur_msg.data[2], request_msg.msg, request_msg.length);
-                cur_msg.dlc = 2 + request_msg.length;
-                can_tx_buf.push(cur_msg);
-            }
-
-            crash_info.core1_state = C1_TX_CAN_MSG;
-            // Transmit messages in the queue when possible
-            if (!awaiting_response && !can_tx_buf.is_empty() && can2040_check_transmit(&cbus))
-            {
-                crash_info.core1_state = C1_TX_CAN_START;
-                cur_msg = can_tx_buf.pop();
-
-                can2040_transmit(&cbus, &cur_msg);
-                msg_send_time = get_absolute_time();    // Record time sent                 
-                awaiting_response = 1;
-                crash_info.core1_state = C1_TX_CAN_SENT;
-            }
-
-            // If we're waiting for a reply and it has taken too long
-            if (awaiting_response && (msg_send_time + 1000 * COMM_MSG_TIMEOUT_MS) < get_absolute_time())
-            {
-                vesc_connected = 0;
-                awaiting_response = 0;
-            }
-        }
-        else
-        {
-            // UART mode; CAN is not being used, keep msg buffer clear
-            can_rx_buf.pop();
-
-            // Send out comm request messages and process the responses
-            while (!comm_request_buf.is_empty())
-            {
-                crash_info.core1_state = C1_TX_UART_MSG;
-                request_msg = comm_request_buf.pop();
-
-                packet_init(uart0_write, process_data, &vesc_comm);
-                memset(send_payload, 0, sizeof(send_payload));
-                memcpy(send_payload, request_msg.msg, request_msg.length);
-
-                packet_send_packet(send_payload, request_msg.length, &vesc_comm);
-
-                // Reset packet that was sent so it can be reused
-                packet_reset(&vesc_comm);    
-
-                crash_info.core1_state = C1_PROCESS_UART_MSG;
-                // Wait for the response packet and process it
-                if (receive_packet_uart(&vesc_comm) == 0)
-                {
-                    // No response, consider vesc connection lost
-                    vesc_connected = 0;
-                } 
-            }
-        }
-
-
-        ///////////// Logging /////////////
-
-        // Compute speed in kph
-        // crash_info.core1_state = C1_LOG_PREP_DATA;
-   
-        switch (sd_status)
-        {
-            case SD_NOT_PRESENT:
-                // If SD_DETECT_GPIO == 0 an SD card is connected
-                if (gpio_get(SD_DETECT_GPIO) == 0)
-                {
-                    sd_status = SD_INIT_FILESYSTEM;
-                }       
-                break;
-
-            case SD_INIT_FILESYSTEM:
-                sd_last_attempt = get_absolute_time();
-                DBG_PRINT(/*"\033[2J\033[H"*/ "FILESYSTEM INIT\n");
-
-                // can2040_stop(&cbus);            
-                result = init_filesystem();
-                // can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO); 
-
-                DBG_PRINT("init_filesystem(): %s\n", FRESULT_str(result));
-
-                if (result == FR_OK)
-                {
-                    sd_status = SD_CREATE_LOG;
-                    sleep_ms(1);            
-                }    
-                break;
-
-            case SD_CREATE_LOG:
-                // Only create log after ESC discovery is done
-                if (esc_ctrl.state == STATE_DO_LOGGING)
-                {
-                    // can2040_stop(&cbus); 
-                    result = create_log_file();    
-                    // can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);           
-                    
-                    DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
-                    if (result == FR_OK)
-                    {
-                        sd_status = SD_PRESENT;
-                        esc_ctrl.state = STATE_STANDBY;
-                        sleep_ms(1);            
-                    }     
-                }        
-                break;
-
-            case SD_ERROR:
-            case SD_PRESENT:
-                // Check if SD card was removed
-                if (gpio_get(SD_DETECT_GPIO))
-                {
-                    sd_status = SD_NOT_PRESENT;
-                }
-
-                if (!log_data_buf.is_empty())
-                {
-                    crash_info.core1_state = C1_LOG_SAVE_DATA;
-                    log_write_data = log_data_buf.pop();
-                    // can2040_stop(&cbus);
-                    pt_log_write.start();               
-                    result = append_data_pt(&log_write_data);    
-                    pt_log_write.stop(); 
-                    // can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
-
-                    if (result != FR_OK)
-                        DBG_PRINT("append_data_pt(): %s\n", FRESULT_str(result));     
-                }
-                break;
-        }
-
-
-        //crash_info.core1_state = C1_LOG_SD_CHECK;
-        // Check if SD card was removed
-        // if ((sd_status == SD_PRESENT || sd_status == SD_ERROR) && gpio_get(SD_DETECT_GPIO))
-        // {
-        //     sd_status = SD_NOT_PRESENT;
-        // }
-        // // If SD_DETECT_GPIO == 0 an SD card is connected
-        // else if (sd_status == SD_NOT_PRESENT && gpio_get(SD_DETECT_GPIO) == 0)
-        // {
-        //     sd_last_attempt = get_absolute_time();
-        //     DBG_PRINT(/*"\033[2J\033[H"*/ "FILESYSTEM INIT\n");
-        //     can2040_stop(&cbus);            
-        //     result = init_filesystem();
-
-        //     DBG_PRINT("init_filesystem(): %s\n", FRESULT_str(result));
-        //     sleep_ms(1);
-
-        //     result = create_log_file();    
-        //     can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);           
-            
-        //     DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
-        //     sleep_ms(1);
-
-        // }
-        // Try to save data to log, even if there was an error previously
-        // else if(esc_ctrl.state == STATE_DO_LOGGING && (sd_status == SD_PRESENT || sd_status == SD_ERROR))
-        // {
-        //     crash_info.core1_state = C1_LOG_SAVE_DATA;
-        //     esc_ctrl.state = STATE_STANDBY;
-        //     can2040_stop(&cbus);
-
-        //     pt_log_write.start();               
-        //     result = append_data_pt(data_pt);    
-        //     pt_log_write.stop(); 
-                       
-        //     can2040_start(&cbus, frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS)*1000, CAN_BAUDRATE, CAN_RX_GPIO, CAN_TX_GPIO);
-
-        //     if (result != FR_OK)
-        //         DBG_PRINT("append_data_pt(): %s\n", FRESULT_str(result));            
-        // } 
-    }
+    
+    run_log_sm();
 }
 
 
@@ -1200,7 +1094,6 @@ void process_data(uint8_t *data, size_t len)
             idx += 4;
         case COMM_GET_VALUES:            
             vesc_connected = 1; 
-            mutex_enter_blocking(float_mutex);
 
             esc_data->ms_today = time_us_64() / 1000;
 
@@ -1235,19 +1128,15 @@ void process_data(uint8_t *data, size_t len)
 
 
             //last byte is int8 status, but data_pt struct has no place for it
-
-            mutex_exit(float_mutex);
             break;
 
         case COMM_GET_DECODED_ADC:
             vesc_connected = 1; 
-            mutex_enter_blocking(float_mutex);
+
             esc_data->adc1_decoded = buffer_get_float32(data, 1e6, &idx);
             adc_v1 = buffer_get_float32(data, 1e6, &idx);
             esc_data->adc2_decoded = buffer_get_float32(data, 1e6, &idx);
             adc_v2 = buffer_get_float32(data, 1e6, &idx);
-            mutex_exit(float_mutex);
-
             break;
 
         case COMM_GET_MCCONF_TEMP:
@@ -1272,7 +1161,7 @@ void process_data(uint8_t *data, size_t len)
              41: gear_ratio
              45: wheel_diameter
             */
-            mutex_enter_blocking(float_mutex);  
+
 
             // idx = 24+1;
             // watt_min = buffer_get_float32_auto(data, &idx);
@@ -1282,15 +1171,7 @@ void process_data(uint8_t *data, size_t len)
             log_data[0].config[esc_ctrl.esc_selected].motor_poles = data[idx++];
             log_data[0].config[esc_ctrl.esc_selected].gear_ratio = buffer_get_float32_auto(data, &idx);
             log_data[0].config[esc_ctrl.esc_selected].wheel_diameter = buffer_get_float32_auto(data, &idx);
-            DBG_PRINT("Received motor config of ESC %d:\n", esc_ctrl.esc_selected);
-            DBG_PRINT(
-                "%d poles, %.2f gear ratio, \n%.2fmm wheel diameter\n",
-                log_data[0].config[esc_ctrl.esc_selected].motor_poles, 
-                log_data[0].config[esc_ctrl.esc_selected].gear_ratio,  
-                log_data[0].config[esc_ctrl.esc_selected].wheel_diameter*1000 
-            );
-            //DBG_PRINT("watt_min: %.0f, watt_max: %.0f\n", watt_min, watt_max);
-            mutex_exit(float_mutex);     
+  
             // Also copy config to the other buffer
             log_data[1].config[esc_ctrl.esc_selected] = log_data[0].config[esc_ctrl.esc_selected];       
             break;
@@ -1300,15 +1181,13 @@ void process_data(uint8_t *data, size_t len)
 
             // Skip selection mask
             idx += 4;
-            mutex_enter_blocking(float_mutex);   
             
             // Scale battery level to be within range of 0-100.0
             esc_data->battery_level = std::max(0.0f, buffer_get_float16(data, 1e1, &idx));   
             if (esc_data->battery_level > 100.0f)
                 esc_data->battery_level = 100.0f;
 
-            //DBG_PRINT("battery_level=%f\n", data_pt->battery_level);
-            mutex_exit(float_mutex);  
+
             // This is the last request packet response, so now we can mark this ESC's requests finished
             esc_ctrl.state = STATE_ESC_DONE;
             break;

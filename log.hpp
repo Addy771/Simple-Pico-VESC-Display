@@ -4,11 +4,19 @@
 
 #include "datatypes.h"
 #include "ff.h"
+#include "circular_buf.hpp"
+
+extern "C"
+{
+
+#include "hw_def.h"
+}
 
 
 #define MIN_FREE_MB 100     // If the SD has less free space than this, the user should be warned
 #define LOG_PREFIX "log_"   // Numbered log filename prefix
 #define MAX_ESCS 4          // Maximum number of ESCs to request data from (CAN mode only)
+#define LOG_BUFFER_SIZE (10 * LOG_SAMPLE_RATE)  // Size of ring buffer used to cache log data. 10 seconds by default to give time for SD card error recovery
 
 // #define DBG_PRINT printf
 #define DBG_PRINT print_and_log
@@ -19,10 +27,19 @@ typedef enum
 {
     SD_NOT_PRESENT,
     SD_INIT_FILESYSTEM,
+    SD_INIT_DONE,
     SD_CREATE_LOG,
     SD_PRESENT,
-    SD_ERROR
+    SD_ERROR,
+    SD_TEST,
+    SD_RESTART
 } sd_state;
+
+typedef enum
+{
+    WRITE_ERROR,
+    LOG_CREATED
+} sd_flag_t;
 
 typedef struct
 {
@@ -130,6 +147,7 @@ typedef struct
     common_log_data_t common;
     esc_log_data_t esc[MAX_ESCS];
     esc_cfg_t config[MAX_ESCS];
+    uint8_t config_received;
 } log_data_combined_t;
 
 #undef DECLARE_FIELD
@@ -143,6 +161,7 @@ typedef struct
 extern log_data_combined_t log_data[2];
 extern double_buf_ctrl_t log_ctrl;
 extern uint8_t sd_status;
+extern circular_buf<log_data_combined_t, LOG_BUFFER_SIZE> log_data_buf; 
 
 FRESULT init_filesystem();
 FRESULT create_log_file();
@@ -150,4 +169,5 @@ FRESULT append_data_pt(log_data_combined_t *data);
 void print_and_log(const char *format, ...);
 int32_t generate_csv_head(FIL *log_file, uint8_t esc_count);
 FRESULT write_data_row(FIL *log_file, log_data_combined_t *data, uint8_t esc_count);
+void run_log_sm(void);
 #endif                

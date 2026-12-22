@@ -429,8 +429,29 @@ void page_controller::update(void)
     log_ctrl.read_in_progress = 0;  
     critical_section_exit(&log_buffer_cs);
 
+
+    static uint8_t saw_configs = 0;
+
     // Common calculations
     mutex_enter_blocking(&float_mutex);
+
+    // The first time we see that all config data was received, note it in the log
+    if (saw_configs == 0 && local_data.config_received)
+    {
+        saw_configs = 1;
+        DBG_PRINT("Received motor config from each ESC.\n");
+
+        for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
+            DBG_PRINT(
+                "ESC %d: %d poles, %.2f gear ratio, \n"
+                "       %.2fmm wheel diameter\n",
+                esc_n,
+                log_data[0].config[esc_n].motor_poles, 
+                log_data[0].config[esc_n].gear_ratio,  
+                log_data[0].config[esc_n].wheel_diameter*1000 
+            );
+    }
+    mutex_exit(&float_mutex);
 
     v_in_smoothed.update(esc_data.v_in);
 
@@ -467,20 +488,20 @@ void page_controller::update(void)
         crash_info.core0_state = C0_PAGE_UPDATE_FLASH;
         nv_settings.data.odometer = local_data.common.odometer;
         last_odometer_store_value = local_data.common.odometer;
-        mutex_exit(&float_mutex);   // Release float lock in case other core is waiting for it
         last_odometer_store_time = current_time;
 
         // flash mutex will be entered
         crash_info.core0_state = C0_PAGE_FLASH_STORE;
         nv_settings.store_data();
 
+        mutex_enter_blocking(&float_mutex);        
         DBG_PRINT("Stored odometer value: %.1f km at page %d, block %d\n", local_data.common.odometer, nv_settings.page_id, nv_settings.block_id);
-        mutex_enter_blocking(&float_mutex);
+        mutex_exit(&float_mutex);
     }
 
     crash_info.core0_state = C0_PAGE_UPDATE_BRAKE;
     brake_active = esc_data.current_motor < -0.5;     
-    mutex_exit(&float_mutex);     
+  
 
     if (!skip_frames)
         skip_frames = FRAMES_TO_SKIP;
@@ -668,7 +689,7 @@ void page_controller::draw_overlay_status(void)
     draw_SD_icon(170, 0);
 
     ////// DEBUG 
-    draw_string(200, 9, "S:%d D:%d", esc_ctrl.state, esc_ctrl.debug_cnt);
+    draw_string(200, 9, "T:%d", local_data.common.time_ms);
 
 
     // Wifi status?
@@ -724,6 +745,7 @@ void page_controller::draw_speed_bar(uint8_t x, uint8_t y, float speed)
         speed_buf = speed;
     }
 
+    mutex_enter_blocking(&float_mutex);
     // Draw main speed value text
     u8g2_SetFont(&u8g2, u8g2_font_logisoso38_tn);
     if (speed_buf < 10)
@@ -732,6 +754,8 @@ void page_controller::draw_speed_bar(uint8_t x, uint8_t y, float speed)
         draw_string(x+22, y-55, "%2.1f", speed_buf);
     else
         draw_string(x+22, y-55, "%3.0f", speed_buf);
+
+    mutex_exit(&float_mutex);
 
     // Keep bars within graph space
     if (speed > bar_max_speed)
@@ -746,7 +770,6 @@ void page_controller::draw_speed_bar(uint8_t x, uint8_t y, float speed)
         u8g2_DrawVLine(&u8g2, x+bar_x, y-axis_label_height-bar_line_h, bar_line_h);
     }    
     
-    mutex_exit(&float_mutex);
 
     // Draw speed bar frame lines
     u8g2_DrawVLine(&u8g2, x, y-axis_label_height-bar_height, bar_height);    // Left edge
@@ -871,8 +894,6 @@ void page_controller::page_single_main_draw(void)
         static bar_graph pwr_bar_neg(&u8g2, 0, 127, pwr_bar_h, 128, 0, 5000, RIGHT_TO_LEFT);
         static bar_graph pwr_bar_pos(&u8g2, 127, 127, pwr_bar_h, 127, 0, 5000, LEFT_TO_RIGHT);
 
-        // Group together floating point code and run with mutex
-        mutex_enter_blocking(&float_mutex);
 
         // If this frame is not to be skipped, update values
         if (!skip_frames)
@@ -903,6 +924,7 @@ void page_controller::page_single_main_draw(void)
         // Battery power
         u8g2_SetFont(&u8g2, u8g2_font_helvB10_tf);   
 
+        mutex_enter_blocking(&float_mutex);
         format_with_si(battery_voltage_buf, print_buf, sizeof(print_buf), "V");
         draw_string(0, side_bar_y+46, print_buf);
 
@@ -1054,8 +1076,6 @@ void page_controller::page_multi_main_draw(void)
         static bar_graph pwr_bar_neg(&u8g2, 0, 127, pwr_bar_h, 128, 0, 5000, RIGHT_TO_LEFT);
         static bar_graph pwr_bar_pos(&u8g2, 127, 127, pwr_bar_h, 127, 0, 5000, LEFT_TO_RIGHT);
 
-        // Group together floating point code and run with mutex
-        mutex_enter_blocking(&float_mutex);
 
         // If this frame is not to be skipped, update values
         if (!skip_frames)
@@ -1086,6 +1106,7 @@ void page_controller::page_multi_main_draw(void)
         // Battery power
         u8g2_SetFont(&u8g2, u8g2_font_helvB10_tf);   
 
+        mutex_enter_blocking(&float_mutex);
         format_with_si(battery_voltage_buf, print_buf, sizeof(print_buf), "V");
         draw_string(0, side_bar_y+46, print_buf);
 

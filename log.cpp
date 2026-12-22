@@ -8,9 +8,15 @@
 #include "ff.h"
 #include "f_util.h"
 #include "hw_config.h"
-#include "hw_def.h"
-#include "page_ctrl.hpp"
 
+#include "page_ctrl.hpp"
+#include "circular_buf.hpp"
+
+extern "C"
+{
+#include "crash.h"
+#include "hw_def.h"
+}
 #include <cstdarg>
 
 #define STR_BUF_LEN 1024    // Length of string buffer which holds a single line of log data text
@@ -23,6 +29,11 @@ char log_filename[30] = "";
 char log_row[STR_BUF_LEN] = "";
 sd_card_t *pSD = sd_get_by_num(0);
 FIL csv_file;
+absolute_time_t sd_timeout;
+FRESULT result;
+circular_buf<log_data_combined_t, LOG_BUFFER_SIZE> log_data_buf;  
+log_data_combined_t log_write_data;
+sd_flag_t sd_flags = 0;
 
 
 // Write the csv column names depending on how many ESCs are connected
@@ -84,7 +95,7 @@ void print_and_log(const char* format, ...)
     va_start(args, format);
 
     // Pass to printf for output to usb serial console
-    vprintf(format, args);
+    //vprintf(format, args);
 
     // Pass to display log system
     vsnprintf(log_buf, sizeof(log_buf), format, args);
@@ -97,6 +108,7 @@ FRESULT init_filesystem()
     sd_card_t *pSD = sd_get_by_num(0);
 
     sd_status = SD_NOT_PRESENT; // Status will be updated if init is successful, otherwise it remains not present
+    sd_timeout = get_absolute_time();
 
     // Try to mount SD card
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
@@ -297,7 +309,6 @@ FRESULT create_log_file()
 
     if (fr != FR_OK)
     {
-        sd_status = SD_ERROR;
         DBG_PRINT("SD mount failed during write attempt!\n%s\n", FRESULT_str(fr));
         return fr;
     }
@@ -306,9 +317,7 @@ FRESULT create_log_file()
 
     if (fr != FR_OK)
     {
-        sd_status = SD_ERROR;
-        DBG_PRINT("SD open failed during write attempt!\n%s\n", FRESULT_str(fr));
-        f_unmount(pSD->pcName);        
+        DBG_PRINT("SD open failed during write attempt!\n%s\n", FRESULT_str(fr));   
         return fr;
     }    
 
@@ -316,11 +325,8 @@ FRESULT create_log_file()
 
     if (write_result < 0)
     {
-        sd_status = SD_ERROR;
         DBG_PRINT("SD write failed!\n");
-        DBG_PRINT("Error while writing CSV columns.\n");
-        f_close(&csv_file);
-        f_unmount(pSD->pcName);        
+        DBG_PRINT("Error while writing CSV columns.\n");  
         return FR_DISK_ERR;
     }        
 
@@ -328,12 +334,11 @@ FRESULT create_log_file()
 
     if (fr != FR_OK)
     {
-        sd_status = SD_ERROR;
         DBG_PRINT("Failed to sync log creation!\n%s\n", FRESULT_str(fr));   
         return fr;
     }       
 
-    return 0;
+    return FR_OK;
 
 }
 
@@ -347,8 +352,7 @@ FRESULT append_data_pt(log_data_combined_t *data)
 
     if (fr != FR_OK)
     {
-        sd_status = SD_ERROR;
-        DBG_PRINT("Failed to write log data row!\n%s\n", FRESULT_str(fr));
+        DBG_PRINT("Failed to write log data row! Time: %dms\n%s\n", data->common.time_ms, FRESULT_str(fr));
         return fr;
     }    
 
@@ -356,13 +360,187 @@ FRESULT append_data_pt(log_data_combined_t *data)
 
     if (fr != FR_OK)
     {
-        sd_status = SD_ERROR;
-        DBG_PRINT("Failed to sync write data!\n%s\n", FRESULT_str(fr));   
+        DBG_PRINT("Failed to sync write data! Time: %dms\n%s\n", data->common.time_ms, FRESULT_str(fr));   
         return fr;
     }        
 
-    sd_status = SD_PRESENT; // No problems encountered
-    return 0;
+    return FR_OK;
+}
+
+
+
+
+void run_log_sm(void)
+{
+    bool sd_test_result;
+    FRESULT fr;
+    static char line_end[] = "\r\n";
+    uint32_t bytes_written;
+
+    while(1)
+    {
+        switch (sd_status)
+        {
+            case SD_NOT_PRESENT:
+                // If SD_DETECT_GPIO == 0 an SD card is connected
+                if (gpio_get(SD_DETECT_GPIO) == 0)
+                {
+                    sd_status = SD_INIT_FILESYSTEM;
+                }       
+                break;
+
+            case SD_INIT_FILESYSTEM:
+                //sd_timeout = get_absolute_time();
+                DBG_PRINT(/*"\033[2J\033[H"*/ "FILESYSTEM INIT\n");
+         
+                result = init_filesystem();
+
+                DBG_PRINT("init_filesystem(): %s\n", FRESULT_str(result));
+
+                if (result == FR_OK)
+                {
+                    sd_status = SD_CREATE_LOG;
+                    sleep_ms(1);            
+                }    
+                break;
+
+            case SD_INIT_DONE:
+                // Wait for ESC discovery before creating the log file
+                if (esc_ctrl.state == STATE_DO_LOGGING)
+                {
+                    sd_status = SD_CREATE_LOG;
+                }                
+                break;
+
+            case SD_CREATE_LOG:
+
+                result = create_log_file();            
+                
+                DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
+                if (result == FR_OK)
+                {
+                    sd_status = SD_PRESENT;
+                    esc_ctrl.state = STATE_STANDBY;
+                    sd_flags |= 1 << LOG_CREATED;
+                }     
+                else
+                {
+                    sd_status = SD_ERROR;
+                }
+                sleep_ms(1);         
+                break;
+
+            case SD_PRESENT:
+                // Check if SD card was removed
+                if (gpio_get(SD_DETECT_GPIO))
+                {
+                    sd_status = SD_NOT_PRESENT;
+                    break;
+                }
+
+                if (!log_data_buf.is_empty())
+                {
+                    crash_info.core1_state = C1_LOG_SAVE_DATA;
+
+                    // If a write error occurred, log_write_data already contains data to be written
+                    if (sd_flags & (1 << WRITE_ERROR))
+                    {
+                        sd_flags &= ~(1 << WRITE_ERROR);    // Clear write error flag
+                    }
+                    else
+                    {
+                        log_write_data = log_data_buf.pop();
+                    }
+
+                    pt_log_write.start();               
+                    result = append_data_pt(&log_write_data);    
+                    pt_log_write.stop(); 
+
+
+                    if (result != FR_OK)
+                    {
+                        DBG_PRINT("append_data_pt(): %s\n", FRESULT_str(result));     
+                        sd_status = SD_ERROR;
+                        sd_flags |= 1 << WRITE_ERROR;
+                    }
+                }
+                break;
+
+            case SD_ERROR:
+                // An error occurred, prepare to test if the SD is working
+                f_close(&csv_file);
+                f_unmount(pSD->pcName);    
+
+                sd_status = SD_TEST;
+                break;
+
+            case SD_TEST:
+                if (time_reached(sd_timeout))
+                {
+                    sd_test_result = pSD->sd_test_com(pSD);
+                    if (sd_test_result)
+                    {
+                        sd_status = SD_RESTART;
+                    }
+                    else
+                    {
+                        // Try SD test again in 50ms
+                        sd_timeout = delayed_by_ms(get_absolute_time(), 50);
+                    }
+
+                }
+                break;
+
+            case SD_RESTART:
+                if (sd_flags & (1 << LOG_CREATED))
+                {
+                    // Log already exists, re-open it and continue
+
+                    // Try to mount SD card
+                    fr = f_mount(&pSD->fatfs, pSD->pcName, 1);    
+
+                    if (fr != FR_OK)
+                    {
+                        DBG_PRINT("SD mount failed!\n%s\n", FRESULT_str(fr));
+                        sd_status = SD_ERROR;
+                        break;
+                    }
+
+                    fr = f_open(&csv_file, log_filename, FA_WRITE | FA_OPEN_APPEND);
+
+                    if (fr != FR_OK)
+                    {
+                        DBG_PRINT("Log open failed!\n%s\n", FRESULT_str(fr));   
+                        sd_status = SD_ERROR;
+                        break;
+                    }
+
+                    // Add a CR+LF in case there's a partial line leftover from the previous write error
+                    fr = f_write(&csv_file, newline, sizeof(newline), &bytes_written);
+
+                    if (fr != FR_OK)
+                    {
+                        DBG_PRINT("Log write failed!\n%s\n", FRESULT_str(fr));   
+                        sd_status = SD_ERROR;
+                        break;
+                    }
+                    else
+                    {
+
+
+                        sd_status = SD_PRESENT;
+                    }    
+
+                }
+                else
+                {
+                    // Log needs to be created
+                    sd_status = SD_CREATE_LOG;
+                }
+                
+                break;
+        }    
+    }
 }
 
 
