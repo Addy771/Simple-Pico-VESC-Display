@@ -44,46 +44,68 @@ static inline const char* core0_state_str(core0_status state)
 }
 
 
+#define C1_LOG_STATES(X)    \
+    X(C1_LOG_INIT)          \
+    X(C1_LOG_LOOP_TOP)      \
+    X(C1_LOG_CREATE_FILE)   \
+    X(C1_LOG_SAVE_DATA)     \
+    X(C1_LOG_ERROR)         \
+    X(C1_LOG_TEST)          \
+    X(C1_LOG_RESTART)       
+
+#define C1_COMM_STATES(X)   \
+    X(C1_COMM_INIT)         \
+    X(C1_COMM_LOOP_TOP)     \
+    X(C1_COMM_STANDBY)      \
+    X(C1_COMM_ESC_RQ)       \
+    X(C1_COMM_ESC_DONE)     \    
+    X(C1_COMM_DO_LOG)       \
+    X(C1_COMM_RECEIVE)      \
+    X(C1_COMM_CAN_RX)       \
+    X(C1_COMM_CAN_TX)       \
+    X(C1_COMM_CAN_TX_SENT)  \
+    X(C1_COMM_UART_TX)      \
+    X(C1_COMM_UART_RX)
+
+
+
+#define DECLARE_STATE(name) name,
+
 typedef enum
 {
-    C1_OFF,
-    C1_ENTRY,
-    C1_INIT_DONE,
-    C1_WAIT_FLASH_MUTEX,
-    C1_LOOP_TOP,
-    C1_COMM_RECEIVE,
-    C1_PROCESS_CAN_MSG,
-    C1_TX_CAN_MSG,
-    C1_TX_CAN_START,
-    C1_TX_CAN_SENT,
-    C1_PROCESS_UART_MSG,
-    C1_TX_UART_MSG,
-    C1_LOG_PREP_DATA,
-    C1_LOG_SD_CHECK,
-    C1_LOG_SAVE_DATA
-} core1_status;
+    C1_LOG_STATES(DECLARE_STATE)
+}core1_log_status;
 
 
-// Translate state number into a string label
-static inline const char* core1_state_str(core1_status state)
+typedef enum
+{
+    C1_COMM_STATES(DECLARE_STATE)
+}core1_comm_status;
+
+
+// Translate Core1 Log loop states into a string label
+static inline const char* core1_log_state_str(core1_log_status state)
 {
     switch (state)
     {
-        case C1_OFF:                return "C1_OFF";
-        case C1_ENTRY:              return "C1_ENTRY";
-        case C1_INIT_DONE:          return "C1_INIT_DONE";
-        case C1_WAIT_FLASH_MUTEX:   return "C1_WAIT_FLASH_MUTEX";
-        case C1_LOOP_TOP:           return "C1_LOOP_TOP";
-        case C1_COMM_RECEIVE:       return "C1_COMM_RECEIVE";
-        case C1_PROCESS_CAN_MSG:    return "C1_PROCESS_CAN_MSG";
-        case C1_TX_CAN_MSG:         return "C1_TX_CAN_MSG";
-        case C1_TX_CAN_START:       return "C1_TX_CAN_START";
-        case C1_TX_CAN_SENT:        return "C1_TX_CAN_SENT";
-        case C1_PROCESS_UART_MSG:   return "C1_PROCESS_UART_MSG";
-        case C1_TX_UART_MSG:        return "C1_TX_UART_MSG";
-        case C1_LOG_PREP_DATA:      return "C1_LOG_PREP_DATA";
-        case C1_LOG_SD_CHECK:       return "C1_LOG_SD_CHECK";
-        case C1_LOG_SAVE_DATA:      return "C1_LOG_SAVE_DATA";
+        #define CS_LOG_CASE(name) case name:     return #name;
+
+        C1_LOG_STATES(CS_LOG_CASE)
+
+        default:                    return "Unknown";
+    }
+}
+
+
+// Translate Core1 Comm loop states into a string label
+static inline const char* core1_comm_state_str(core1_comm_status state)
+{
+    switch (state)
+    {
+        #define CS_COMM_CASE(name) case name:     return #name;
+
+        C1_COMM_STATES(CS_COMM_CASE)
+
         default:                    return "Unknown";
     }
 }
@@ -112,7 +134,8 @@ typedef struct
     uint8_t watchdog_trip;
     uint8_t fault_caused_reset;
     core0_status core0_state;
-    core1_status core1_state;
+    core1_log_status core1_log_state;
+    core1_comm_status core1_comm_state;
 } crash_info_t;
 
 extern volatile crash_info_t crash_info;

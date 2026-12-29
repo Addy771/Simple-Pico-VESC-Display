@@ -143,7 +143,8 @@ int main()
         crash_info.watchdog_trip = 0;
         crash_info.fault_caused_reset = 0;
         crash_info.core0_state = C0_ENTRY;
-        crash_info.core1_state = C1_OFF;
+        crash_info.core1_comm_state = C1_COMM_INIT;
+        crash_info.core1_log_state = C1_LOG_INIT;
 
         previous_crash = {};    // clear previous_crash
     }
@@ -658,10 +659,12 @@ uint8_t can_scan_active = 0;
 #define COMM_PERIOD_US  5000    // How often the alarm will fire this interrupt
 bool comm_callback(repeating_timer_t *rt)
 {
+    crash_info.core1_comm_state = C1_COMM_LOOP_TOP;
 
     switch (esc_ctrl.state)
     {
         case STATE_STANDBY:
+            crash_info.core1_comm_state = C1_COMM_STANDBY;
             // If it's time to get the next set of sample data, move the state machine out of standby
             if (time_reached(next_sample) && esc_ctrl.esc_selected == 0)
             {
@@ -685,6 +688,7 @@ bool comm_callback(repeating_timer_t *rt)
             break;
             
         case STATE_ESC_RQ:
+            crash_info.core1_comm_state = C1_COMM_ESC_RQ;
             esc_ctrl.timeout = delayed_by_ms(get_absolute_time(), COMM_MSG_TIMEOUT_MS);
             generate_requests(vesc_can_ids[esc_ctrl.esc_selected]);
             esc_ctrl.state = STATE_ESC_WAIT;
@@ -702,6 +706,7 @@ bool comm_callback(repeating_timer_t *rt)
             break;
 
         case STATE_ESC_DONE:
+            crash_info.core1_comm_state = C1_COMM_ESC_DONE;
             if (esc_ctrl.esc_selected != (esc_ctrl.esc_count - 1))
             {
                 // Set up for the next ESC to be polled
@@ -782,6 +787,7 @@ bool comm_callback(repeating_timer_t *rt)
             break;
 
         case STATE_DO_LOGGING:
+            crash_info.core1_comm_state = C1_COMM_DO_LOG;
             esc_ctrl.debug_cnt++;
             log_data_buf.push(log_data[log_ctrl.write_selection]);
             // If the SD card is connected and initialized, buffer the data to be written to the log file
@@ -796,13 +802,13 @@ bool comm_callback(repeating_timer_t *rt)
     }
 
 
-    crash_info.core1_state = C1_COMM_RECEIVE;
+    crash_info.core1_comm_state = C1_COMM_RECEIVE;
     // Handle CAN messages if CAN mode is enabled
     if (page_ctrl.nv_settings.get_flag(COMM_USE_CAN))
     {
         if (!can_rx_buf.is_empty())
         {
-            crash_info.core1_state = C1_PROCESS_CAN_MSG;
+            crash_info.core1_comm_state = C1_COMM_CAN_RX;
             cur_msg = can_rx_buf.pop();
 
             // MS bytes should be 0x8000 for VESC messages
@@ -928,17 +934,16 @@ bool comm_callback(repeating_timer_t *rt)
             can_tx_buf.push(cur_msg);
         }
 
-        crash_info.core1_state = C1_TX_CAN_MSG;
         // Transmit messages in the queue when possible
         if (!awaiting_response && !can_tx_buf.is_empty() && can2040_check_transmit(&cbus))
         {
-            crash_info.core1_state = C1_TX_CAN_START;
+            crash_info.core1_comm_state = C1_COMM_CAN_TX;
             cur_msg = can_tx_buf.pop();
 
             can2040_transmit(&cbus, &cur_msg);
             msg_send_time = get_absolute_time();    // Record time sent                 
             awaiting_response = 1;
-            crash_info.core1_state = C1_TX_CAN_SENT;
+            crash_info.core1_comm_state = C1_COMM_CAN_TX_SENT;
         }
 
         // If we're waiting for a reply and it has taken too long
@@ -956,7 +961,7 @@ bool comm_callback(repeating_timer_t *rt)
         // Send out comm request messages and process the responses
         while (!comm_request_buf.is_empty())
         {
-            crash_info.core1_state = C1_TX_UART_MSG;
+            crash_info.core1_comm_state = C1_COMM_UART_TX;
             request_msg = comm_request_buf.pop();
 
             packet_init(uart0_write, process_data, &vesc_comm);
@@ -968,7 +973,7 @@ bool comm_callback(repeating_timer_t *rt)
             // Reset packet that was sent so it can be reused
             packet_reset(&vesc_comm);    
 
-            crash_info.core1_state = C1_PROCESS_UART_MSG;
+            crash_info.core1_comm_state = C1_COMM_UART_RX;
             // Wait for the response packet and process it
             if (receive_packet_uart(&vesc_comm) == 0)
             {
@@ -994,7 +999,6 @@ void core1_entry()
     exception_set_exclusive_handler(NMI_EXCEPTION, nmi_handler);    
 
     DBG_PRINT("Core 1 launched.\n");
-    crash_info.core1_state = C1_ENTRY;
 
     if (rtc_time_valid)
     {
@@ -1067,7 +1071,6 @@ void core1_entry()
     irq_set_priority(CAN_PIO_IRQn, 1);      // CAN2040 interrupt, high priority
 
     //DBG_PRINT("Comm. interface init complete.\n");
-    crash_info.core1_state = C1_INIT_DONE;
     
     run_log_sm();
 }

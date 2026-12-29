@@ -34,6 +34,7 @@ FRESULT result;
 circular_buf<log_data_combined_t, LOG_BUFFER_SIZE> log_data_buf;  
 log_data_combined_t log_write_data;
 sd_flag_t sd_flags = 0;
+extern volatile absolute_time_t core1_last_loop;
 
 
 // Write the csv column names depending on how many ESCs are connected
@@ -95,7 +96,7 @@ void print_and_log(const char* format, ...)
     va_start(args, format);
 
     // Pass to printf for output to usb serial console
-    //vprintf(format, args);
+    vprintf(format, args);
 
     // Pass to display log system
     vsnprintf(log_buf, sizeof(log_buf), format, args);
@@ -377,8 +378,12 @@ void run_log_sm(void)
     static char line_end[] = "\r\n";
     uint32_t bytes_written;
 
+
+
     while(1)
     {
+        core1_last_loop = get_absolute_time();
+        crash_info.core1_log_state = C1_LOG_LOOP_TOP;
         switch (sd_status)
         {
             case SD_NOT_PRESENT:
@@ -413,6 +418,7 @@ void run_log_sm(void)
                 break;
 
             case SD_CREATE_LOG:
+                crash_info.core1_log_state = C1_LOG_CREATE_FILE;
 
                 result = create_log_file();            
                 
@@ -440,7 +446,7 @@ void run_log_sm(void)
 
                 if (!log_data_buf.is_empty())
                 {
-                    crash_info.core1_state = C1_LOG_SAVE_DATA;
+                    crash_info.core1_log_state = C1_LOG_SAVE_DATA;
 
                     // If a write error occurred, log_write_data already contains data to be written
                     if (sd_flags & (1 << WRITE_ERROR))
@@ -467,6 +473,7 @@ void run_log_sm(void)
                 break;
 
             case SD_ERROR:
+                crash_info.core1_log_state = C1_LOG_ERROR;
                 // An error occurred, prepare to test if the SD is working
                 f_close(&csv_file);
                 f_unmount(pSD->pcName);    
@@ -475,6 +482,7 @@ void run_log_sm(void)
                 break;
 
             case SD_TEST:
+                crash_info.core1_log_state = C1_LOG_TEST;
                 if (time_reached(sd_timeout))
                 {
                     sd_test_result = pSD->sd_test_com(pSD);
@@ -492,6 +500,7 @@ void run_log_sm(void)
                 break;
 
             case SD_RESTART:
+                crash_info.core1_log_state = C1_LOG_RESTART;
                 if (sd_flags & (1 << LOG_CREATED))
                 {
                     // Log already exists, re-open it and continue
@@ -516,7 +525,7 @@ void run_log_sm(void)
                     }
 
                     // Add a CR+LF in case there's a partial line leftover from the previous write error
-                    fr = f_write(&csv_file, newline, sizeof(newline), &bytes_written);
+                    fr = f_write(&csv_file, line_end, sizeof(line_end) - 1, &bytes_written);
 
                     if (fr != FR_OK)
                     {

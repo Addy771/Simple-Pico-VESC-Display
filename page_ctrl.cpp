@@ -311,6 +311,8 @@ void page_controller::update(void)
         page_node_connect(&page_debug, &page_main, &page_performance);
         page_main.prev = &page_debug;
         page_performance.next = &page_debug;
+        DBG_PRINT("Previous display crash data found.\n");
+        current_page = &page_debug; //////////// DEBUG TEMPORARY
     }    
 
 
@@ -1711,6 +1713,7 @@ void page_controller::page_details_draw()
 // Output previous crash details
 void page_controller::page_debug_draw()
 {
+    uint8_t y, y_inc;
     // Tasks that happen once when the page first appears
     if (new_page)
     {
@@ -1725,13 +1728,21 @@ void page_controller::page_debug_draw()
     draw_string(5, 28, "Debug Info:");
 
     u8g2_SetFont(&u8g2, u8g2_font_helvR08_tf);
+    y = 44;
+    y_inc = 16;
 
-    draw_string(15, 50, "Watchdog Reset: %s", (previous_crash.watchdog_trip && previous_crash.fault_caused_reset == 0)? "True" : "False");
-    draw_string(15, 68, "Fault: %s", exception_str(previous_crash.reason));
+    draw_string(15, y, "Watchdog Reset: %s", (previous_crash.watchdog_trip && previous_crash.fault_caused_reset == 0)? "True" : "False");
+    y += y_inc;
+    draw_string(15, y, "Fault: %s", exception_str(previous_crash.reason));
+    y += y_inc;
     if (previous_crash.core == 0 || previous_crash.core == 1)
-        draw_string(15, 86, "Core: %d", previous_crash.core);
-    draw_string(15, 104, "Core 0 crash state: %s", core0_state_str(previous_crash.core0_state));
-    draw_string(15, 122, "Core 1 crash state: %s", core1_state_str(previous_crash.core1_state));
+        draw_string(15, y, "Core: %d", previous_crash.core);
+    y += y_inc;
+    draw_string(15, y, "Core 0 crash state: %s", core0_state_str(previous_crash.core0_state));
+    y += y_inc;
+    draw_string(15, y, "Core 1 comm. state: %s", core1_comm_state_str(previous_crash.core1_comm_state));
+    y += y_inc;
+    draw_string(15, y, "Core 1 log state  : %s", core1_log_state_str(previous_crash.core1_log_state));    
 
     u8g2_SendBuffer(&u8g2);
 }
