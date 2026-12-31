@@ -34,7 +34,7 @@ FRESULT result;
 circular_buf<log_data_combined_t, LOG_BUFFER_SIZE> log_data_buf;  
 log_data_combined_t log_write_data;
 sd_flag_t sd_flags = 0;
-extern volatile absolute_time_t core1_last_loop;
+extern volatile absolute_time_t c1_log_timestamp;
 
 
 // Write the csv column names depending on how many ESCs are connected
@@ -382,7 +382,7 @@ void run_log_sm(void)
 
     while(1)
     {
-        core1_last_loop = get_absolute_time();
+        c1_log_timestamp = get_absolute_time();
         crash_info.core1_log_state = C1_LOG_LOOP_TOP;
         switch (sd_status)
         {
@@ -420,13 +420,16 @@ void run_log_sm(void)
             case SD_CREATE_LOG:
                 crash_info.core1_log_state = C1_LOG_CREATE_FILE;
 
+                // Don't create log unless an ESC is connected
+                if (esc_ctrl.esc_count == 0)
+                    break;
+
                 result = create_log_file();            
                 
                 DBG_PRINT("create_log_file(): %s\n", FRESULT_str(result));
                 if (result == FR_OK)
                 {
                     sd_status = SD_PRESENT;
-                    esc_ctrl.state = STATE_STANDBY;
                     sd_flags |= 1 << LOG_CREATED;
                 }     
                 else

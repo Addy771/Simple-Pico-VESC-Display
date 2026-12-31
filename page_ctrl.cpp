@@ -72,7 +72,8 @@ volatile perf_tracker pt_page_update;
 volatile perf_tracker pt_page_draw;
 volatile perf_tracker pt_log_write;
 
-extern volatile absolute_time_t core1_last_loop;
+extern volatile absolute_time_t c1_log_timestamp;
+extern volatile absolute_time_t c1_comm_timestamp;
 log_data_combined_t local_data;
 critical_section_t log_buffer_cs;
 
@@ -232,7 +233,7 @@ page_controller::page_controller(void)
 
 
     current_page = &page_main;  // Set first page to be shown on startup
-    current_page = &page_log;
+    current_page = &page_log;   //////////// DEBUG TEMPORARY
     new_page = 1;
 
     // If multi mode was previously enabled, change main page to the multi ESC version
@@ -455,11 +456,11 @@ void page_controller::update(void)
     }
     mutex_exit(&float_mutex);
 
-    v_in_smoothed.update(esc_data.v_in);
+    v_in_smoothed.update(local_data.live_data.battery_v_avg);
 
     speed_smoothed.update(local_data.common.speed_avg);
     motor_amps_avg.update(fabs(esc_data.current_motor)); 
-    batt_amps_avg.update(fabs(esc_data.current_in));
+    batt_amps_avg.update(fabs(local_data.live_data.battery_cur_avg));
 
     static absolute_time_t last_odometer_count = get_absolute_time();
     absolute_time_t current_time = get_absolute_time();
@@ -634,10 +635,15 @@ void page_controller::draw_SD_icon(uint16_t x_coord, uint16_t y_coord)
             break;
 
         case SD_NOT_PRESENT:
+        case SD_INIT_FILESYSTEM:
+        case SD_INIT_DONE:
+        case SD_CREATE_LOG:
             u8g2_DrawXBMP(&u8g2, x_coord, y_coord, sd_none_width, sd_none_height, sd_none_bits);
             break;
 
         case SD_ERROR:
+        case SD_TEST:
+        case SD_RESTART:
             u8g2_DrawXBMP(&u8g2, x_coord, y_coord, sd_err_width, sd_err_height, sd_err_bits);
             break;
 
@@ -690,8 +696,14 @@ void page_controller::draw_overlay_status(void)
     // SD card working?
     draw_SD_icon(170, 0);
 
-    ////// DEBUG 
-    draw_string(200, 9, "T:%d", local_data.common.time_ms);
+    ////// DEBUG TEMPORARY
+    //draw_string(183, 9, esc_state_str(esc_ctrl.state));
+    //draw_string(183, 9, core1_comm_state_str(crash_info.core1_comm_state));
+    int32_t log_diff = (get_absolute_time() - c1_log_timestamp) / 1000;
+    int32_t comm_diff = (get_absolute_time() - c1_comm_timestamp) / 1000;
+    extern absolute_time_t next_ping_time;
+    
+    draw_string(183, 9, "dP:%d", (get_absolute_time() - next_ping_time) / 1000);
 
 
     // Wifi status?
@@ -704,7 +716,7 @@ void page_controller::draw_overlay_status(void)
 
 
         mutex_enter_blocking(&float_mutex);
-        uint filled_px = 20 * esc_data.battery_level / 100;        
+        uint filled_px = 20 * local_data.live_data.battery_level_avg / 100;        
         draw_string(30, 9, "%3.1fV", v_in_smoothed.get_value());
         mutex_exit(&float_mutex);
 
@@ -737,7 +749,6 @@ void page_controller::draw_speed_bar(uint8_t x, uint8_t y, float speed)
     uint8_t axis_text_y;
     static float speed_buf = 0.0f;   
 
-    mutex_enter_blocking(&float_mutex);
     speed = fabs(speed);
     bar_max_height = bar_height + bar_x_2_term * bar_width*bar_width;
 
@@ -852,7 +863,7 @@ void page_controller::page_single_main_draw(void)
         nv_settings.store_data();
         mui_GotoForm(&mui, 3, 0);   // Trip counters selected
     }
-
+  
     // Don't draw page items when in a prompt form
     if (mui_GetCurrentFormId(&mui) != 4 && mui_GetCurrentFormId(&mui) != 6)
     {
@@ -872,6 +883,7 @@ void page_controller::page_single_main_draw(void)
         draw_string(190, side_bar_y-4, "FET");
         draw_string(188, side_bar_y+15, "MTR");
 
+        
         // Motor current bar
         static bar_graph MTR_current(&u8g2, 0, side_bar_y, 16, 60, 0,  120, LEFT_TO_RIGHT);
         MTR_current.set_font(u8g2_font_t0_11_te);
@@ -896,31 +908,31 @@ void page_controller::page_single_main_draw(void)
         static bar_graph pwr_bar_neg(&u8g2, 0, 127, pwr_bar_h, 128, 0, 5000, RIGHT_TO_LEFT);
         static bar_graph pwr_bar_pos(&u8g2, 127, 127, pwr_bar_h, 127, 0, 5000, LEFT_TO_RIGHT);
 
-
+         
         // If this frame is not to be skipped, update values
         if (!skip_frames)
         {
             battery_voltage_buf = v_in_smoothed.get_value();
-            battery_current_buf = esc_data.current_in;
-            battery_power_buf = esc_data.p_in;
+            battery_current_buf = local_data.live_data.battery_cur_avg;
+            battery_power_buf = local_data.common.p_in_total;
             efficiency_wh_km_buf = wh_used / session_distance;
         }
 
-        if (esc_data.p_in >= 0)
+        if (local_data.common.p_in_total >= 0)
         {
             pwr_bar_neg.draw(0);
-            pwr_bar_pos.draw(esc_data.p_in);
+            pwr_bar_pos.draw(local_data.common.p_in_total);
         }
         else
         {
-            pwr_bar_neg.draw(fabs(esc_data.p_in));
+            pwr_bar_neg.draw(fabs(local_data.common.p_in_total));
             pwr_bar_pos.draw(0);        
         }
 
-        batt_level.draw(esc_data.battery_level);    
-        MTR_current.draw(fabs(esc_data.current_motor));   
-        FET_temp.draw(esc_data.temp_mos);
-        MTR_temp.draw(esc_data.temp_motor);     
+        batt_level.draw(local_data.live_data.battery_level_avg);    
+        // MTR_current.draw(fabs(esc_data.current_motor));   
+        // FET_temp.draw(esc_data.temp_mos);
+        // MTR_temp.draw(esc_data.temp_motor);     
 
         // Text values
         // Battery power
@@ -943,7 +955,7 @@ void page_controller::page_single_main_draw(void)
         // draw_string(odo_start_x, side_bar_y+44, "1337  1337");
         draw_string(odo_start_x+33, side_bar_y+31, "%.1f", nv_settings.data.trip_a);
         draw_string(odo_start_x+33, side_bar_y+45, "%.1f", nv_settings.data.trip_b);    
-        draw_string(odo_start_x, side_bar_y+58, "Odo: %.1f", esc_data.odometer);
+        draw_string(odo_start_x, side_bar_y+58, "Odo: %.1f", local_data.common.odometer);
         draw_string(odo_start_x, side_bar_y+72, "Wh/km: %.1f", efficiency_wh_km_buf);
 
         mutex_exit(&float_mutex);
@@ -962,7 +974,7 @@ void page_controller::page_single_main_draw(void)
             draw_string(113, 9, "%02d:%02d", rtc_time.hour, rtc_time.min);
         }
     }
-
+    
     // Pass button presses to MUI
     if (btn_pressed[PB_LEFT])
     {
@@ -996,7 +1008,7 @@ void page_controller::page_single_main_draw(void)
             mui_GotoForm(&mui, 2, 0);
     }
 
-    mui_Draw(&mui);
+    mui_Draw(&mui); 
     u8g2_SendBuffer(&u8g2);
 }
 

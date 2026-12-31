@@ -109,7 +109,8 @@ absolute_time_t next_fps_count = current_time_ms;
 absolute_time_t last_odometer_count = current_time_ms;
 absolute_time_t prev_time_sample = current_time_ms;
 absolute_time_t buff_write_time;
-volatile absolute_time_t core1_last_loop = current_time_ms;
+volatile absolute_time_t c1_log_timestamp = current_time_ms;
+volatile absolute_time_t c1_comm_timestamp = current_time_ms;
 
 page_controller page_ctrl;
 log_data_t *data_pt;
@@ -259,7 +260,7 @@ int main()
     while(1)
     {
         // Only update watchdog if core1 is not stalled
-        if (time_us_64() - core1_last_loop < (WATCHDOG_TIMEOUT_MS) * 1000)
+        if (time_us_64() - c1_log_timestamp < (WATCHDOG_TIMEOUT_MS) * 1000)
             watchdog_update();
 
         crash_info.core0_state = C0_WAIT_FOR_FRAME;
@@ -589,6 +590,9 @@ void calc_common_values(void)
     
 
     log_data[log_ctrl.write_selection].common.p_in_total = 0.0f;
+    log_data[log_ctrl.write_selection].live_data.battery_level_avg = 0.0f;
+    log_data[log_ctrl.write_selection].live_data.battery_v_avg = 0.0f;
+    log_data[log_ctrl.write_selection].live_data.battery_cur_avg = 0.0f;
 
     for (uint8_t esc_n = 0; esc_n < esc_ctrl.esc_count; esc_n++)
     {
@@ -599,6 +603,11 @@ void calc_common_values(void)
 
             // Sum input power of each ESC  
             log_data[log_ctrl.write_selection].common.p_in_total += log_data[log_ctrl.write_selection].esc[esc_n].p_in; 
+
+            // Sum battery values detected by each ESC
+            log_data[log_ctrl.write_selection].live_data.battery_level_avg += log_data[log_ctrl.write_selection].esc[esc_n].battery_level;
+            log_data[log_ctrl.write_selection].live_data.battery_v_avg += log_data[log_ctrl.write_selection].esc[esc_n].v_in;
+            log_data[log_ctrl.write_selection].live_data.battery_cur_avg += log_data[log_ctrl.write_selection].esc[esc_n].current_in;
 
             // Calculate and sum speed in meters per second
             pole_pairs = log_data[log_ctrl.write_selection].config[esc_n].motor_poles / 2;
@@ -616,6 +625,9 @@ void calc_common_values(void)
 
     if (escs_active != 0)
     {
+        log_data[log_ctrl.write_selection].live_data.battery_level_avg /= escs_active;
+        log_data[log_ctrl.write_selection].live_data.battery_v_avg /= escs_active;
+        log_data[log_ctrl.write_selection].live_data.battery_cur_avg /= escs_active;
         speed_sum_m_per_s /= escs_active;
 
         if (page_ctrl.nv_settings.get_flag(USE_MPH))
@@ -660,6 +672,7 @@ uint8_t can_scan_active = 0;
 bool comm_callback(repeating_timer_t *rt)
 {
     crash_info.core1_comm_state = C1_COMM_LOOP_TOP;
+    c1_comm_timestamp = get_absolute_time();
 
     switch (esc_ctrl.state)
     {
@@ -865,14 +878,14 @@ bool comm_callback(repeating_timer_t *rt)
 
         
         // initiate scan to ping all addresses if it wasn't done yet
-        if (esc_ctrl.state == STATE_SCAN_CAN && !can_scan_active && next_ping_time < get_absolute_time())
+        if (esc_ctrl.state == STATE_SCAN_CAN && !can_scan_active && time_reached(next_ping_time))
         {
             can_scan_active = 1;
             can_ping_addr = 1;  // Skip address 0
             DBG_PRINT("Initiating CAN bus probe.\n");
         }
         
-        if (can_scan_active && next_ping_time < get_absolute_time())
+        if (can_scan_active && time_reached(next_ping_time))
         {
             if (!can_tx_buf.is_full())
             {
@@ -1037,12 +1050,15 @@ void core1_entry()
         // UART mode
         esc_ctrl.esc_count = 1;     // In UART mode there can only be one ESC
         esc_ctrl.state = STATE_REQUEST_CFG_INIT;
+        DBG_PRINT("Comm. interface is UART.\n");
     }
     else
     {
         // CAN mode
         esc_ctrl.state = STATE_SCAN_CAN;
+        DBG_PRINT("Comm. interface is CAN.\n");
     }
+
     esc_ctrl.esc_selected = 0;   
 
     next_sample = get_absolute_time();    
@@ -1068,7 +1084,7 @@ void core1_entry()
     // IRQ priority set in b7..b6, lower numbers are higher priority
     // Low 0xC0 0x80 0x40 0x00 High
     irq_set_priority(TIMER_IRQ_2, 0xC0);    // Comm interrupt, low priority
-    irq_set_priority(CAN_PIO_IRQn, 1);      // CAN2040 interrupt, high priority
+    irq_set_priority(CAN_PIO_IRQn, 0x00);      // CAN2040 interrupt, high priority
 
     //DBG_PRINT("Comm. interface init complete.\n");
     

@@ -142,11 +142,21 @@ typedef struct
 } esc_cfg_t;
 
 
+// Data for display, not saved to log file
+typedef struct
+{
+    float battery_level_avg;
+    float battery_v_avg;
+    float battery_cur_avg;
+} live_data_t;
+
+
 typedef struct
 {
     common_log_data_t common;
     esc_log_data_t esc[MAX_ESCS];
     esc_cfg_t config[MAX_ESCS];
+    live_data_t live_data;
     uint8_t config_received;
 } log_data_combined_t;
 

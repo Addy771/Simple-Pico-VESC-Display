@@ -51,20 +51,39 @@ typedef struct
 extern misc_data_t misc_data;
 
 
+#define ESC_POLL_STATES(X)      \
+    X(STATE_STANDBY)            \
+    X(STATE_ESC_RQ)             \
+    X(STATE_ESC_WAIT)           \
+    X(STATE_ESC_DONE)           \
+    X(STATE_CREATE_LOG)         \
+    X(STATE_DO_LOGGING)         \
+    X(STATE_SCAN_CAN)           \
+    X(STATE_REQUEST_CFG_INIT)   \
+    X(STATE_REQUEST_CFG_SEND)   \
+    X(STATE_REQUEST_CFG_WAIT)
+
+#define ENUM_STATE(name) name,
+
 // State machine to track requesting from multiple ESCs
 typedef enum
 {
-    STATE_STANDBY,
-    STATE_ESC_RQ,
-    STATE_ESC_WAIT,
-    STATE_ESC_DONE,
-    STATE_CREATE_LOG,
-    STATE_DO_LOGGING,
-    STATE_SCAN_CAN,
-    STATE_REQUEST_CFG_INIT,
-    STATE_REQUEST_CFG_SEND,
-    STATE_REQUEST_CFG_WAIT
+    ESC_POLL_STATES(ENUM_STATE)
 } esc_poll_state_t;
+
+
+// Translate ESC polling states into a string label
+static inline const char* esc_state_str(esc_poll_state_t state)
+{
+    switch (state)
+    {
+        #define ESC_STATE_CASE(name) case name:     return #name;
+
+        ESC_POLL_STATES(ESC_STATE_CASE)
+
+        default:                    return "Unknown";
+    }
+}
 
 
 // ESC polling control data
